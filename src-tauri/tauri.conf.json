@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "zen-notes",
   "mainBinaryName": "zen-notes",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "identifier": "com.yashw.zennotes",
   "build": {
     "frontendDist": "../ui"
@@ -35,7 +35,7 @@
     ],
     "category": "Utility",
     "shortDescription": "Fast, distraction-free, high-contrast local note-taking knowledge base",
-    "longDescription": "Zen Notes is a lightweight, pitch-black high-contrast local Markdown knowledge base with wikilinks, backlinks, daily notes, and a 2D canvas knowledge graph.",
+    "longDescription": "Zen Notes is a lightweight, high-contrast local Markdown knowledge base with hierarchical folders, wikilinks, backlinks, daily notes, outline navigation, and a 2D canvas knowledge graph.",
     "linux": {
       "deb": {
         "depends": []

@@ -24,6 +24,15 @@ class KnowledgeGraph {
     this.resize();
   }
 
+  getThemeColors() {
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    return {
+      labelColor: isLight ? '#12151a' : '#ffffff',
+      linkStroke: isLight ? '#b3a794' : '#3b475c',
+      arrowFill: isLight ? '#6e737c' : '#94a3b8'
+    };
+  }
+
   resize() {
     const dpr = window.devicePixelRatio || 1;
     const cw = this.canvas.clientWidth;
@@ -39,35 +48,56 @@ class KnowledgeGraph {
   }
 
   getNodeColor(title, note) {
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
     const tags = (note && Array.isArray(note.tags) ? note.tags : []).map(t =>
       t.toLowerCase().replace(/^#/, '')
     );
 
     // Daily notes in amber
     if (tags.includes('daily') || title.toLowerCase().startsWith('daily')) {
-      return '#fbbf24';
+      return isLight ? '#b45309' : '#fbbf24';
     }
 
     // Domain-specific tag colors for instant visual grouping
-    const tagColorMap = {
-      architecture: '#38bdf8',
-      performance: '#38bdf8',
-      code: '#38bdf8',
-      dev: '#38bdf8',
-      hardware: '#34d399',
-      display: '#34d399',
-      linux: '#34d399',
-      archlinux: '#34d399',
-      todo: '#fb7185',
-      tasks: '#fb7185',
-      project: '#fb7185',
-      idea: '#818cf8',
-      research: '#818cf8',
-      reference: '#818cf8',
-      zen: '#c084fc',
-      productivity: '#c084fc',
-      general: '#c084fc'
-    };
+    const tagColorMap = isLight
+      ? {
+          architecture: '#0369a1',
+          performance: '#0369a1',
+          code: '#0369a1',
+          dev: '#0369a1',
+          hardware: '#15803d',
+          display: '#15803d',
+          linux: '#15803d',
+          archlinux: '#15803d',
+          todo: '#be123c',
+          tasks: '#be123c',
+          project: '#be123c',
+          idea: '#4338ca',
+          research: '#4338ca',
+          reference: '#4338ca',
+          zen: '#7c3aed',
+          productivity: '#7c3aed',
+          general: '#7c3aed'
+        }
+      : {
+          architecture: '#38bdf8',
+          performance: '#38bdf8',
+          code: '#38bdf8',
+          dev: '#38bdf8',
+          hardware: '#34d399',
+          display: '#34d399',
+          linux: '#34d399',
+          archlinux: '#34d399',
+          todo: '#fb7185',
+          tasks: '#fb7185',
+          project: '#fb7185',
+          idea: '#818cf8',
+          research: '#818cf8',
+          reference: '#818cf8',
+          zen: '#c084fc',
+          productivity: '#c084fc',
+          general: '#c084fc'
+        };
 
     for (const tag of tags) {
       if (tagColorMap[tag]) {
@@ -75,9 +105,10 @@ class KnowledgeGraph {
       }
     }
 
-    // Deterministic high-contrast palette for other custom tags
     if (tags.length > 0) {
-      const palette = ['#2dd4bf', '#f472b6', '#fb923c', '#a78bfa', '#60a5fa'];
+      const palette = isLight
+        ? ['#0f766e', '#be185d', '#c2410c', '#6d28d9', '#1d4ed8']
+        : ['#2dd4bf', '#f472b6', '#fb923c', '#a78bfa', '#60a5fa'];
       let hash = 0;
       const primary = tags[0];
       for (let i = 0; i < primary.length; i++) {
@@ -86,8 +117,7 @@ class KnowledgeGraph {
       return palette[hash % palette.length];
     }
 
-    // General / untagged notes in purple
-    return '#c084fc';
+    return isLight ? '#7c3aed' : '#c084fc';
   }
 
   hexToRgba(hex, alpha) {
@@ -108,9 +138,8 @@ class KnowledgeGraph {
     const count = Math.max(entries.length, 1);
     const nodeIndex = {};
 
-    this.ctx.font = 'bold 11px sans-serif';
+    this.ctx.font = 'bold 12px sans-serif';
 
-    // Create nodes with tag-based colors and measured label bounds
     entries.forEach(([title, note], idx) => {
       const angle = (idx / count) * 2 * Math.PI;
       const baseRadius = Math.max(180, count * 30);
@@ -122,6 +151,7 @@ class KnowledgeGraph {
       const node = {
         id: title,
         title,
+        note,
         x: this.width / 2 + Math.cos(angle) * radiusOffset,
         y: this.height / 2 + Math.sin(angle) * radiusOffset,
         vx: 0,
@@ -138,7 +168,6 @@ class KnowledgeGraph {
       nodeIndex[title] = node;
     });
 
-    // Create directed links
     const linkKeys = new Set();
     for (const [title, note] of entries) {
       if (!note.outlinks) continue;
@@ -156,7 +185,6 @@ class KnowledgeGraph {
       }
     }
 
-    // Track bidirectional links so opposing arrows don't overlap
     for (const link of this.links) {
       const reverseKey = `${link.target.id}\0${link.source.id}`;
       if (linkKeys.has(reverseKey)) {
@@ -217,7 +245,6 @@ class KnowledgeGraph {
 
   simulate(steps = 1, pinnedNode = null) {
     for (let s = 0; s < steps; s++) {
-      // Repulsion between nodes
       for (let i = 0; i < this.nodes.length; i++) {
         for (let j = i + 1; j < this.nodes.length; j++) {
           const a = this.nodes[i];
@@ -236,7 +263,6 @@ class KnowledgeGraph {
         }
       }
 
-      // Spring attraction on links
       for (const link of this.links) {
         const dx = link.target.x - link.source.x;
         const dy = link.target.y - link.source.y;
@@ -249,7 +275,6 @@ class KnowledgeGraph {
         link.target.vy -= (dy / dist) * force;
       }
 
-      // Center gravity & damping
       const cx = this.width / 2;
       const cy = this.height / 2;
       for (const node of this.nodes) {
@@ -272,12 +297,12 @@ class KnowledgeGraph {
   }
 
   render() {
+    const theme = this.getThemeColors();
     this.ctx.clearRect(0, 0, this.width, this.height);
     this.ctx.save();
     this.ctx.translate(this.panX, this.panY);
     this.ctx.scale(this.zoom, this.zoom);
 
-    // Draw directional links with arrowheads
     const headLen = 8;
     const headAngle = Math.PI / 6;
 
@@ -291,7 +316,6 @@ class KnowledgeGraph {
       const ux = dx / dist;
       const uy = dy / dist;
 
-      // Offset parallel opposing links slightly so both arrows remain visible
       const isBidi = this.bidirectionalPairs.has(`${source.id}\0${target.id}`);
       const perpOffset = isBidi ? 4.5 : 0;
       const ox = -uy * perpOffset;
@@ -302,16 +326,15 @@ class KnowledgeGraph {
       const endX = target.x - ux * (target.radius + 5) + ox;
       const endY = target.y - uy * (target.radius + 5) + oy;
 
-      this.ctx.strokeStyle = '#3b475c';
+      this.ctx.strokeStyle = theme.linkStroke;
       this.ctx.lineWidth = 1.4;
       this.ctx.beginPath();
       this.ctx.moveTo(startX, startY);
       this.ctx.lineTo(endX, endY);
       this.ctx.stroke();
 
-      // Directional arrowhead at target node edge
       const angle = Math.atan2(endY - startY, endX - startX);
-      this.ctx.fillStyle = '#94a3b8';
+      this.ctx.fillStyle = theme.arrowFill;
       this.ctx.beginPath();
       this.ctx.moveTo(endX, endY);
       this.ctx.lineTo(
@@ -326,26 +349,25 @@ class KnowledgeGraph {
       this.ctx.fill();
     }
 
-    // Draw Nodes
-    this.ctx.font = 'bold 11px sans-serif';
+    this.ctx.font = 'bold 12px sans-serif';
     this.ctx.textAlign = 'center';
 
     for (const node of this.nodes) {
-      // Tag-colored glow halo
+      const color = this.getNodeColor(node.title, node.note);
+      const glowColor = this.hexToRgba(color, 0.18);
+
       this.ctx.beginPath();
       this.ctx.arc(node.x, node.y, node.radius + 3, 0, Math.PI * 2);
-      this.ctx.fillStyle = node.glowColor;
+      this.ctx.fillStyle = glowColor;
       this.ctx.fill();
 
-      // Core node circle
       this.ctx.beginPath();
       this.ctx.arc(node.x, node.y, node.radius, 0, Math.PI * 2);
-      this.ctx.fillStyle = node.color;
+      this.ctx.fillStyle = color;
       this.ctx.fill();
 
-      // Node label (bold crisp white text)
-      this.ctx.fillStyle = '#ffffff';
-      this.ctx.fillText(node.title, node.x, node.y + node.radius + 15);
+      this.ctx.fillStyle = theme.labelColor;
+      this.ctx.fillText(node.title, node.x, node.y + node.radius + 16);
     }
 
     this.ctx.restore();
@@ -364,7 +386,9 @@ class KnowledgeGraph {
         const dy = node.y - mouseY;
         if (Math.sqrt(dx * dx + dy * dy) < node.radius + 4) {
           this.draggedNode = node;
-          if (this.onSelectNode) this.onSelectNode(node.title);
+          if (this.onSelectNode) {
+            this.onSelectNode(node.title, { newTab: e.ctrlKey || e.metaKey || e.button === 1 });
+          }
           return;
         }
       }

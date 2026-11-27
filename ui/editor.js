@@ -787,11 +787,11 @@ class LivePreviewEditor {
       if (wikilinkEl) {
         const lineEl = this._findLineElement(wikilinkEl);
         const isLineActive = lineEl && lineEl.classList.contains('lp-line-active');
-        if (!isLineActive || e.ctrlKey || e.metaKey) {
+        if (!isLineActive || e.ctrlKey || e.metaKey || e.button === 1) {
           e.preventDefault();
           const target = wikilinkEl.dataset.target;
           if (target && this.onOpenWikilink) {
-            this.onOpenWikilink(target);
+            this.onOpenWikilink(target, { newTab: e.ctrlKey || e.metaKey || e.button === 1 });
           }
           return;
         }
@@ -831,6 +831,15 @@ class LivePreviewEditor {
       }
       this._isSyncing = false;
     });
+  }
+
+  scrollToLine(lineIdx) {
+    const lineEl = this.el.children[lineIdx];
+    if (!lineEl) return;
+    lineEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    lineEl.classList.remove('lp-flash');
+    void lineEl.offsetWidth;
+    lineEl.classList.add('lp-flash');
   }
 
   _toggleTaskOnLine(lineIdx) {
