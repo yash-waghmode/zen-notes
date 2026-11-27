@@ -6,9 +6,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, State};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,6 +25,14 @@ pub struct NoteMetadata {
 pub struct VaultChangedPayload {
     pub kind: String,
     pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GitCommitInfo {
+    pub hash: String,
+    pub short_hash: String,
+    pub date: String,
+    pub message: String,
 }
 
 struct WatcherHandle {
@@ -116,6 +125,24 @@ fn sanitize_rel_folder_path(rel_path: &str) -> Result<PathBuf, String> {
     Ok(clean)
 }
 
+fn sanitize_existing_rel_path(rel_path: &str) -> Result<PathBuf, String> {
+    let mut clean = PathBuf::new();
+    for seg in rel_path.split(['/', '\\']) {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            continue;
+        }
+        if trimmed == ".." {
+            return Err("Invalid path: '..' is not allowed".to_string());
+        }
+        clean.push(trimmed);
+    }
+    if clean.as_os_str().is_empty() {
+        return Err("Target path cannot be empty".to_string());
+    }
+    Ok(clean)
+}
+
 fn to_slash_rel_path(vault_root: &Path, full_path: &Path) -> String {
     let rel = full_path.strip_prefix(vault_root).unwrap_or(full_path);
     rel.components()
@@ -125,6 +152,243 @@ fn to_slash_rel_path(vault_root: &Path, full_path: &Path) -> String {
         })
         .collect::<Vec<String>>()
         .join("/")
+}
+
+fn format_utc_timestamp(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    let hour = rem / 3600;
+    let minute = (rem % 3600) / 60;
+    let second = rem % 60;
+
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        year, m, d, hour, minute, second
+    )
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .map_err(|e| format!("Failed to execute git: {}", e))
+}
+
+fn ensure_git_repo(vault_path: &Path) -> Result<bool, String> {
+    if !vault_path.exists() {
+        fs::create_dir_all(vault_path)
+            .map_err(|e| format!("Failed to create vault directory: {}", e))?;
+    }
+
+    let git_dir = vault_path.join(".git");
+    let newly_created = !git_dir.exists();
+
+    if newly_created {
+        let out = run_git(vault_path, &["init"])?;
+        if !out.status.success() {
+            return Err(format!(
+                "git init failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+    }
+
+    // Ensure local user.name and user.email exist so commits never fail
+    let name_out = run_git(vault_path, &["config", "user.name"])?;
+    if !name_out.status.success() || String::from_utf8_lossy(&name_out.stdout).trim().is_empty() {
+        let _ = run_git(vault_path, &["config", "user.name", "Zen Notes"]);
+    }
+    let email_out = run_git(vault_path, &["config", "user.email"])?;
+    if !email_out.status.success() || String::from_utf8_lossy(&email_out.stdout).trim().is_empty() {
+        let _ = run_git(vault_path, &["config", "user.email", "zen-notes@local"]);
+    }
+
+    let gitignore_path = vault_path.join(".gitignore");
+    if !gitignore_path.exists() {
+        let _ = fs::write(&gitignore_path, ".DS_Store\nThumbs.db\n*.swp\n*~\n");
+    }
+
+    Ok(newly_created)
+}
+
+#[tauri::command]
+fn init_git_repo(vault_dir: String) -> Result<bool, String> {
+    let vault_path = Path::new(&vault_dir);
+    ensure_git_repo(vault_path)
+}
+
+#[tauri::command]
+fn git_snapshot(vault_dir: String, note_title: Option<String>) -> Result<String, String> {
+    let vault_path = Path::new(&vault_dir);
+    ensure_git_repo(vault_path)?;
+
+    let add_out = run_git(vault_path, &["add", "-A"])?;
+    if !add_out.status.success() {
+        return Err(format!(
+            "git add failed: {}",
+            String::from_utf8_lossy(&add_out.stderr)
+        ));
+    }
+
+    let status_out = run_git(vault_path, &["status", "--porcelain"])?;
+    if String::from_utf8_lossy(&status_out.stdout).trim().is_empty() {
+        return Ok("clean".to_string());
+    }
+
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ts = format_utc_timestamp(now_secs);
+    let title = note_title
+        .as_deref()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Vault");
+    let msg = format!("snapshot: {} ({})", title, ts);
+
+    let commit_out = run_git(vault_path, &["commit", "-m", &msg])?;
+    if !commit_out.status.success() {
+        return Err(format!(
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit_out.stderr)
+        ));
+    }
+
+    Ok("committed".to_string())
+}
+
+#[tauri::command]
+fn get_note_history(file_path: String) -> Vec<GitCommitInfo> {
+    let path = Path::new(&file_path);
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    if !parent.exists() {
+        return Vec::new();
+    }
+
+    let Ok(top_out) = run_git(parent, &["rev-parse", "--show-toplevel"]) else {
+        return Vec::new();
+    };
+    if !top_out.status.success() {
+        return Vec::new();
+    }
+    let repo_root_str = String::from_utf8_lossy(&top_out.stdout).trim().to_string();
+    let repo_root = PathBuf::from(&repo_root_str);
+
+    let norm_root = normalize_path(&repo_root);
+    let norm_file = normalize_path(path);
+    let rel_str = to_slash_rel_path(&norm_root, &norm_file);
+
+    let Ok(log_out) = run_git(
+        &repo_root,
+        &[
+            "log",
+            "--follow",
+            "-n",
+            "30",
+            "--pretty=format:%H\x1f%h\x1f%ai\x1f%s",
+            "--",
+            &rel_str,
+        ],
+    ) else {
+        return Vec::new();
+    };
+
+    if !log_out.status.success() {
+        return Vec::new();
+    }
+
+    let stdout = String::from_utf8_lossy(&log_out.stdout);
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let parts: Vec<&str> = line.split('\x1f').collect();
+            if parts.len() >= 4 {
+                Some(GitCommitInfo {
+                    hash: parts[0].to_string(),
+                    short_hash: parts[1].to_string(),
+                    date: parts[2].to_string(),
+                    message: parts[3..].join(" "),
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+#[tauri::command]
+fn restore_note_version(
+    file_path: String,
+    commit_hash: String,
+    state: State<'_, VaultWatcherState>,
+) -> Result<(), String> {
+    let clean_hash = commit_hash.trim();
+    if clean_hash.is_empty()
+        || clean_hash.len() > 40
+        || !clean_hash.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("Invalid commit hash".to_string());
+    }
+
+    let path = Path::new(&file_path);
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Invalid file path".to_string())?;
+
+    let top_out = run_git(parent, &["rev-parse", "--show-toplevel"])?;
+    if !top_out.status.success() {
+        return Err("Not a git repository".to_string());
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
+    let norm_root = normalize_path(&repo_root);
+    let norm_file = normalize_path(path);
+    let rel_str = to_slash_rel_path(&norm_root, &norm_file);
+
+    let spec = format!("{}:{}", clean_hash, rel_str);
+    let show_out = run_git(&repo_root, &["show", &spec])?;
+    if !show_out.status.success() {
+        return Err(format!(
+            "Failed to read version {}: {}",
+            clean_hash,
+            String::from_utf8_lossy(&show_out.stderr)
+        ));
+    }
+
+    mark_internal_write(&state.recent_internal_writes, path);
+    fs::write(path, &show_out.stdout)
+        .map_err(|e| format!("Failed to write restored file: {}", e))?;
+
+    let title = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Note");
+    let short = &clean_hash[..clean_hash.len().min(7)];
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let ts = format_utc_timestamp(now_secs);
+    let msg = format!("snapshot: Restore {} ({}) ({})", title, short, ts);
+    let _ = run_git(&repo_root, &["add", "-A"]);
+    let _ = run_git(&repo_root, &["commit", "-m", &msg]);
+
+    Ok(())
 }
 
 #[tauri::command]
@@ -372,27 +636,129 @@ fn rename_note(
 }
 
 #[tauri::command]
+fn rename_folder(
+    vault_dir: String,
+    old_rel_path: String,
+    new_name: String,
+    state: State<'_, VaultWatcherState>,
+) -> Result<String, String> {
+    let vault_root = Path::new(&vault_dir);
+    let old_rel = sanitize_existing_rel_path(&old_rel_path)?;
+    let old_path = vault_root.join(&old_rel);
+    if !old_path.exists() || !old_path.is_dir() {
+        return Err(format!("Folder '{}' does not exist", old_rel_path));
+    }
+
+    let safe_name = sanitize_filename(&new_name);
+    let parent_dir = old_path.parent().unwrap_or(vault_root);
+    let new_path = parent_dir.join(&safe_name);
+
+    if new_path != old_path {
+        if new_path.exists() {
+            return Err(format!("A folder named '{}' already exists here", safe_name));
+        }
+        mark_internal_write(&state.recent_internal_writes, &old_path);
+        mark_internal_write(&state.recent_internal_writes, &new_path);
+        fs::rename(&old_path, &new_path)
+            .map_err(|e| format!("Failed to rename folder: {}", e))?;
+    }
+
+    Ok(to_slash_rel_path(vault_root, &new_path))
+}
+
+#[tauri::command]
+fn duplicate_note(
+    vault_dir: String,
+    file_path: String,
+    state: State<'_, VaultWatcherState>,
+) -> Result<NoteMetadata, String> {
+    let vault_root = Path::new(&vault_dir);
+    let src_path = PathBuf::from(&file_path);
+    if !src_path.exists() || !src_path.is_file() {
+        return Err(format!("Source note '{}' does not exist", file_path));
+    }
+
+    let stem = src_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Untitled");
+    let parent_dir = src_path.parent().unwrap_or(vault_root);
+
+    let mut copy_title = format!("{} Copy", stem);
+    let mut dest_path = parent_dir.join(format!("{}.md", copy_title));
+    let mut counter = 2;
+    while dest_path.exists() {
+        copy_title = format!("{} Copy {}", stem, counter);
+        dest_path = parent_dir.join(format!("{}.md", copy_title));
+        counter += 1;
+    }
+
+    mark_internal_write(&state.recent_internal_writes, &dest_path);
+    fs::copy(&src_path, &dest_path)
+        .map_err(|e| format!("Failed to duplicate note: {}", e))?;
+
+    let modified = fs::metadata(&dest_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+
+    let rel_path = to_slash_rel_path(vault_root, &dest_path);
+    let folder = dest_path
+        .parent()
+        .map(|p| to_slash_rel_path(vault_root, p))
+        .unwrap_or_default();
+
+    Ok(NoteMetadata {
+        title: copy_title,
+        file_path: dest_path.to_string_lossy().to_string(),
+        rel_path,
+        folder,
+        modified,
+    })
+}
+
+#[tauri::command]
+fn delete_permanently(
+    vault_dir: String,
+    rel_path: String,
+    state: State<'_, VaultWatcherState>,
+) -> Result<(), String> {
+    let vault_root = Path::new(&vault_dir);
+    let clean_rel = sanitize_existing_rel_path(&rel_path)?;
+    let target_path = vault_root.join(&clean_rel);
+
+    if !target_path.exists() {
+        return Err(format!("Item '{}' does not exist", rel_path));
+    }
+
+    let norm_root = normalize_path(vault_root);
+    let norm_target = normalize_path(&target_path);
+    if norm_target == norm_root || !norm_target.starts_with(&norm_root) {
+        return Err("Refusing to delete outside vault root".to_string());
+    }
+
+    mark_internal_write(&state.recent_internal_writes, &target_path);
+    if target_path.is_dir() {
+        fs::remove_dir_all(&target_path)
+            .map_err(|e| format!("Failed to delete folder: {}", e))?;
+    } else {
+        fs::remove_file(&target_path)
+            .map_err(|e| format!("Failed to delete note: {}", e))?;
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
 fn archive_item(
     vault_dir: String,
     rel_path: String,
     state: State<'_, VaultWatcherState>,
 ) -> Result<String, String> {
     let vault_root = Path::new(&vault_dir);
-    let mut src_rel = PathBuf::new();
-    for seg in rel_path.split(['/', '\\']) {
-        let trimmed = seg.trim();
-        if trimmed.is_empty() || trimmed == "." {
-            continue;
-        }
-        if trimmed == ".." {
-            return Err("Invalid path".to_string());
-        }
-        src_rel.push(trimmed);
-    }
-
-    if src_rel.as_os_str().is_empty() {
-        return Err("Target path cannot be empty".to_string());
-    }
+    let src_rel = sanitize_existing_rel_path(&rel_path)?;
 
     let src_path = vault_root.join(&src_rel);
     if !src_path.exists() {
@@ -418,7 +784,7 @@ fn archive_item(
     let mut dest_path = archive_root.join(file_name);
 
     if dest_path.exists() {
-        let ts = std::time::SystemTime::now()
+        let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
@@ -457,6 +823,9 @@ fn watch_vault(
         fs::create_dir_all(&vault_path)
             .map_err(|e| format!("Failed to create vault directory '{}': {}", vault_dir, e))?;
     }
+
+    // Automatically initialize Git repo in the vault if not already present
+    let _ = ensure_git_repo(&vault_path);
 
     let mut active_guard = state
         .active
@@ -568,8 +937,15 @@ fn main() {
             create_note,
             create_folder,
             rename_note,
+            rename_folder,
+            duplicate_note,
+            delete_permanently,
             archive_item,
-            watch_vault
+            watch_vault,
+            init_git_repo,
+            git_snapshot,
+            get_note_history,
+            restore_note_version
         ])
         .run(tauri::generate_context!())
         .expect("error while running zen-notes");

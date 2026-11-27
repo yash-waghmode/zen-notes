@@ -1,11 +1,12 @@
-// Zen Notes - Lightweight Live Preview Markdown Editor (Zero build steps)
-// Designed for low-overhead performance on dual-core hardware (Celeron N4020).
+// Zen Notes v0.3 - Lightweight Live Preview Markdown Editor (Zero build steps)
+// Designed for zero-lag, zero-stutter typing on low-spec hardware.
 
 class LivePreviewEditor {
   constructor(containerEl, options = {}) {
     this.el = containerEl;
     this.onInput = options.onInput || null;
     this.onOpenWikilink = options.onOpenWikilink || null;
+    this.getNoteTitles = options.getNoteTitles || (() => []);
 
     this._content = '';
     this._lines = [''];
@@ -20,7 +21,14 @@ class LivePreviewEditor {
     this._historyIndex = -1;
     this._lastHistoryTime = 0;
 
+    // Wikilink Autocomplete state
+    this._acPopup = null;
+    this._acMatches = [];
+    this._acSelectedIndex = 0;
+    this._acRange = null; // { line, startCol, endCol }
+
     this._initDOM();
+    this._initAutocomplete();
     this._initEvents();
   }
 
@@ -34,6 +42,17 @@ class LivePreviewEditor {
     }
   }
 
+  _initAutocomplete() {
+    let popup = document.getElementById('wikilink-autocomplete');
+    if (!popup) {
+      popup = document.createElement('div');
+      popup.id = 'wikilink-autocomplete';
+      popup.className = 'wikilink-autocomplete hidden';
+      document.body.appendChild(popup);
+    }
+    this._acPopup = popup;
+  }
+
   get value() {
     return this._content;
   }
@@ -45,6 +64,7 @@ class LivePreviewEditor {
     this._blockStates = this._computeBlockStates(this._lines);
     this._activeStartLine = -1;
     this._activeEndLine = -1;
+    this._hideAutocomplete();
     this._resetHistory(normalized);
     this._renderAllLines();
   }
@@ -54,6 +74,41 @@ class LivePreviewEditor {
     this._updateActiveLinesFromSelection();
   }
 
+  // --- Public Editing Helpers (used by Context Menu & Shortcuts) ---
+
+  getSelectedText() {
+    const { start, end } = this.getSelectionOffsets();
+    return this._content.slice(start, end);
+  }
+
+  insertAtCursor(text) {
+    const { start, end } = this.getSelectionOffsets();
+    this._spliceContent(start, end, text);
+    this.el.focus();
+  }
+
+  wrapSelection(prefix, suffix = prefix, placeholder = '') {
+    const { start, end } = this.getSelectionOffsets();
+    const selected = this._content.slice(start, end);
+    const inner = selected || placeholder;
+    const inserted = `${prefix}${inner}${suffix}`;
+    this._spliceContent(start, end, inserted);
+
+    if (!selected && placeholder) {
+      this.setSelectionOffsets(
+        start + prefix.length,
+        start + prefix.length + placeholder.length
+      );
+    } else if (!selected) {
+      this.setSelectionOffsets(start + prefix.length, start + prefix.length);
+    } else {
+      this.setSelectionOffsets(start + inserted.length, start + inserted.length);
+    }
+    this.el.focus();
+  }
+
+  // --- Undo / Redo ---
+
   _resetHistory(content) {
     this._history = [{ content, start: 0, end: 0 }];
     this._historyIndex = 0;
@@ -62,7 +117,6 @@ class LivePreviewEditor {
 
   _pushHistory(content, start, end, force = false) {
     const now = Date.now();
-    // Truncate redo branch if we edited after undo
     if (this._historyIndex < this._history.length - 1) {
       this._history = this._history.slice(0, this._historyIndex + 1);
     }
@@ -117,6 +171,7 @@ class LivePreviewEditor {
     this._renderAllLines();
     this.setSelectionOffsets(snap.start, snap.end);
     this._isSyncing = false;
+    this._hideAutocomplete();
     this._emitInput();
   }
 
@@ -126,14 +181,17 @@ class LivePreviewEditor {
     }
   }
 
-  // Compute fenced code block state in a single O(N) pass
+  // Compute block states (fenced code, progress callouts, markdown tables) in O(N)
   _computeBlockStates(lines) {
     const states = new Array(lines.length);
     let inCode = false;
     let lang = '';
+    let inProgress = false;
 
     for (let i = 0; i < lines.length; i++) {
-      const trimmed = lines[i].trimStart();
+      const raw = lines[i];
+      const trimmed = raw.trim();
+
       if (trimmed.startsWith('```')) {
         if (!inCode) {
           inCode = true;
@@ -144,11 +202,37 @@ class LivePreviewEditor {
           states[i] = { type: 'code-fence-close', lang };
           lang = '';
         }
-      } else if (inCode) {
-        states[i] = { type: 'code-body', lang };
-      } else {
-        states[i] = { type: 'normal' };
+        continue;
       }
+
+      if (inCode) {
+        states[i] = { type: 'code-body', lang };
+        continue;
+      }
+
+      if (/^>\s*\[!progress\]/i.test(trimmed)) {
+        inProgress = true;
+        states[i] = { type: 'progress-open' };
+        continue;
+      }
+
+      if (inProgress && /^>\s*\[!end\]/i.test(trimmed)) {
+        inProgress = false;
+        states[i] = { type: 'progress-close' };
+        continue;
+      }
+
+      // Markdown table detection: pipe row
+      if (/^\|.*\|$/.test(trimmed)) {
+        if (/^\|[\s:|-]+\|$/.test(trimmed) && trimmed.includes('-')) {
+          states[i] = { type: 'table-sep', inProgress };
+        } else {
+          states[i] = { type: 'table-row', inProgress };
+        }
+        continue;
+      }
+
+      states[i] = { type: 'normal', inProgress };
     }
     return states;
   }
@@ -177,8 +261,72 @@ class LivePreviewEditor {
 
   _createLineElement(index) {
     const div = document.createElement('div');
-    this._populateLineElement(div, index);
+    if (this._isLineActive(index)) {
+      this._populateActivePlainLine(div, index);
+    } else {
+      this._populateLineElement(div, index);
+    }
     return div;
+  }
+
+  // Compute CSS classes for a line without touching its childNodes
+  _computeLineClassName(index, isActive) {
+    const raw = this._lines[index] ?? '';
+    const state = this._blockStates[index] || { type: 'normal' };
+    const classes = ['lp-line'];
+    if (isActive) classes.push('lp-line-active');
+    if (state.inProgress) classes.push('lp-progress-body');
+
+    if (state.type === 'code-fence-open') {
+      classes.push('lp-code-fence', 'lp-code-fence-open');
+    } else if (state.type === 'code-fence-close') {
+      classes.push('lp-code-fence', 'lp-code-fence-close');
+    } else if (state.type === 'code-body') {
+      classes.push('lp-code-body');
+    } else if (state.type === 'progress-open') {
+      classes.push('lp-callout-header');
+    } else if (state.type === 'progress-close') {
+      classes.push('lp-callout-end');
+    } else if (state.type === 'table-sep') {
+      classes.push('lp-table-line', 'lp-table-sep');
+    } else if (state.type === 'table-row') {
+      classes.push('lp-table-line');
+    } else if (raw.length > 0) {
+      const headingMatch = raw.match(/^(#{1,6})(\s+)(.*)$/);
+      if (headingMatch) {
+        classes.push('lp-heading', `lp-h${headingMatch[1].length}`);
+      } else if (/^(\s*>\s?)(.*)$/.test(raw)) {
+        classes.push('lp-blockquote');
+      } else if (/^([ \t]*-\s+\[)([ xX])(\]\s+)(.*)$/.test(raw)) {
+        const m = raw.match(/^([ \t]*-\s+\[)([ xX])(\]\s+)(.*)$/);
+        classes.push('lp-task-line');
+        if (m && m[2].toLowerCase() === 'x') classes.push('lp-task-checked');
+      } else if (/^([ \t]*)([-*+])(\s+)(.*)$/.test(raw)) {
+        classes.push('lp-list-line');
+      } else if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(raw)) {
+        classes.push('lp-hr');
+      }
+    }
+
+    return classes.join(' ');
+  }
+
+  // Active line uses a single plain text node (or <br> if empty) so native typing NEVER fights DOM re-renders
+  _populateActivePlainLine(div, index) {
+    const raw = this._lines[index] ?? '';
+    const state = this._blockStates[index] || { type: 'normal' };
+    div.className = this._computeLineClassName(index, true);
+    div.dataset.line = String(index);
+    if (state.type === 'code-fence-open' && state.lang) {
+      div.dataset.lang = state.lang;
+    } else {
+      delete div.dataset.lang;
+    }
+    if (raw.length === 0) {
+      div.innerHTML = '<br>';
+    } else {
+      div.textContent = raw;
+    }
   }
 
   _populateLineElement(div, index) {
@@ -186,15 +334,11 @@ class LivePreviewEditor {
     const state = this._blockStates[index] || { type: 'normal' };
     const isActive = this._isLineActive(index);
 
-    div.className = 'lp-line';
+    div.className = this._computeLineClassName(index, isActive);
     div.dataset.line = String(index);
-    if (isActive) {
-      div.classList.add('lp-line-active');
-    }
 
     // Fenced Code Block lines
     if (state.type === 'code-fence-open') {
-      div.classList.add('lp-code-fence', 'lp-code-fence-open');
       if (state.lang) div.dataset.lang = state.lang;
       else delete div.dataset.lang;
       if (raw.length === 0) {
@@ -212,14 +356,12 @@ class LivePreviewEditor {
     }
 
     if (state.type === 'code-fence-close') {
-      div.classList.add('lp-code-fence', 'lp-code-fence-close');
       delete div.dataset.lang;
       div.innerHTML = `<span class="lp-syntax">${this._escapeHtml(raw)}</span>`;
       return;
     }
 
     if (state.type === 'code-body') {
-      div.classList.add('lp-code-body');
       delete div.dataset.lang;
       if (raw.length === 0) {
         div.innerHTML = '<br>';
@@ -236,12 +378,32 @@ class LivePreviewEditor {
       return;
     }
 
+    if (state.type === 'progress-open') {
+      div.innerHTML = `<span class="lp-callout-badge">⚡ PROGRESS TRACKER</span><span class="lp-syntax">${this._escapeHtml(raw)}</span>`;
+      return;
+    }
+
+    if (state.type === 'progress-close') {
+      div.innerHTML = `<span class="lp-callout-end-label">End Progress</span><span class="lp-syntax">${this._escapeHtml(raw)}</span>`;
+      return;
+    }
+
+    if (state.type === 'table-sep' || state.type === 'table-row') {
+      // Clean monospace pipe formatting
+      const parts = raw.split('|');
+      let html = '';
+      for (let p = 0; p < parts.length; p++) {
+        if (p > 0) html += '<span class="lp-table-pipe">|</span>';
+        html += this._renderInlineMarkdown(parts[p]);
+      }
+      div.innerHTML = html;
+      return;
+    }
+
     // Headings: # through ######
     const headingMatch = raw.match(/^(#{1,6})(\s+)(.*)$/);
     if (headingMatch) {
       const [, hashes, space, body] = headingMatch;
-      const level = hashes.length;
-      div.classList.add('lp-heading', `lp-h${level}`);
       div.innerHTML =
         `<span class="lp-syntax lp-heading-mark">${this._escapeHtml(hashes + space)}</span>` +
         this._renderInlineMarkdown(body);
@@ -252,7 +414,6 @@ class LivePreviewEditor {
     const quoteMatch = raw.match(/^(\s*>\s?)(.*)$/);
     if (quoteMatch) {
       const [, prefix, body] = quoteMatch;
-      div.classList.add('lp-blockquote');
       div.innerHTML =
         `<span class="lp-syntax lp-quote-mark">${this._escapeHtml(prefix)}</span>` +
         this._renderInlineMarkdown(body);
@@ -264,8 +425,6 @@ class LivePreviewEditor {
     if (taskMatch) {
       const [, pre, checkChar, post, body] = taskMatch;
       const isChecked = checkChar.toLowerCase() === 'x';
-      div.classList.add('lp-task-line');
-      if (isChecked) div.classList.add('lp-task-checked');
       div.innerHTML =
         `<span class="lp-task-prefix" data-checked="${isChecked}"><span class="lp-syntax">${this._escapeHtml(pre + checkChar + post)}</span></span>` +
         `<span class="lp-task-body">${this._renderInlineMarkdown(body)}</span>`;
@@ -275,8 +434,8 @@ class LivePreviewEditor {
     // Unordered list item: - text or * text
     const listMatch = raw.match(/^([ \t]*)([-*+])(\s+)(.*)$/);
     if (listMatch) {
-      const [, indent, bullet, space, body] = listMatch;
-      div.classList.add('lp-list-line');
+      const [, indent, bullet, space] = listMatch;
+      const body = listMatch[4];
       div.innerHTML =
         `<span class="lp-list-indent">${this._escapeHtml(indent)}</span>` +
         `<span class="lp-list-bullet"><span class="lp-syntax">${this._escapeHtml(bullet + space)}</span></span>` +
@@ -286,7 +445,6 @@ class LivePreviewEditor {
 
     // Horizontal rule: --- or ***
     if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(raw)) {
-      div.classList.add('lp-hr');
       div.innerHTML = `<span class="lp-syntax">${this._escapeHtml(raw)}</span>`;
       return;
     }
@@ -299,15 +457,8 @@ class LivePreviewEditor {
   _renderInlineMarkdown(text) {
     if (!text) return '';
 
-    // Tokenize in order of precedence:
-    // 1. Inline code `...`
-    // 2. Wikilinks [[...]]
-    // 3. Bold+Italic ***...***
-    // 4. Bold **...** or __...__
-    // 5. Italic *...* or _..._ (not inside words for _)
-    // 6. Hashtags #tag
     const tokenRegex =
-      /(`[^`]+`)|(\[\[[^\]]+\]\])|(\*\*\*[^*]+?\*\*\*)|(\*\*[^*]+?\*\*|__[^_]+?__)|(\*[^*\s][^*]*?\*|\*[^*\s]\*|(?:^|(?<=\s))_[^_\s][^_]*?_(?=\s|$|[.,!?;:]))|((?:^|(?<=\s))#[a-zA-Z0-9_\-]+)/g;
+      /(`[^`]+`)|(\[\[[^\]]+\]\])|(\*\*\*[^*]+?\*\*\*)|(\*\*[^*]+?\*\*|__[^_]+?__)|(~~[^~]+?~~)|(\*[^*\s][^*]*?\*|\*[^*\s]\*|(?:^|(?<=\s))_[^_\s][^_]*?_(?=\s|$|[.,!?;:]))|((?:^|(?<=\s))#[a-zA-Z0-9_\-]+)/g;
 
     let result = '';
     let lastIndex = 0;
@@ -321,7 +472,6 @@ class LivePreviewEditor {
       const full = match[0];
 
       if (match[1]) {
-        // Inline code: `code`
         const inner = full.slice(1, -1);
         result +=
           `<span class="lp-inline-code">` +
@@ -330,7 +480,6 @@ class LivePreviewEditor {
           `<span class="lp-syntax">\`</span>` +
           `</span>`;
       } else if (match[2]) {
-        // Wikilink: [[target]] or [[target|alias]]
         const inner = full.slice(2, -2);
         const pipeIdx = inner.indexOf('|');
         if (pipeIdx !== -1) {
@@ -351,7 +500,6 @@ class LivePreviewEditor {
             `</span>`;
         }
       } else if (match[3]) {
-        // Bold + Italic: ***text***
         const inner = full.slice(3, -3);
         result +=
           `<span class="lp-bold lp-italic">` +
@@ -360,7 +508,6 @@ class LivePreviewEditor {
           `<span class="lp-syntax">***</span>` +
           `</span>`;
       } else if (match[4]) {
-        // Bold: **text** or __text__
         const marker = full.slice(0, 2);
         const inner = full.slice(2, -2);
         result +=
@@ -370,7 +517,14 @@ class LivePreviewEditor {
           `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
           `</span>`;
       } else if (match[5]) {
-        // Italic: *text* or _text_
+        const inner = full.slice(2, -2);
+        result +=
+          `<span class="lp-strike">` +
+          `<span class="lp-syntax">~~</span>` +
+          `${this._renderInlineMarkdown(inner)}` +
+          `<span class="lp-syntax">~~</span>` +
+          `</span>`;
+      } else if (match[6]) {
         const marker = full[0];
         const inner = full.slice(1, -1);
         result +=
@@ -379,8 +533,7 @@ class LivePreviewEditor {
           `${this._renderInlineMarkdown(inner)}` +
           `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
           `</span>`;
-      } else if (match[6]) {
-        // Hashtag: #tag
+      } else if (match[7]) {
         result += `<span class="lp-tag">${this._escapeHtml(full)}</span>`;
       }
 
@@ -414,7 +567,7 @@ class LivePreviewEditor {
       if (remaining <= len || i === this._lines.length - 1) {
         return { line: i, col: Math.min(remaining, len) };
       }
-      remaining -= len + 1; // +1 for '\n'
+      remaining -= len + 1;
     }
     return { line: 0, col: 0 };
   }
@@ -454,9 +607,8 @@ class LivePreviewEditor {
     while ((node = walker.nextNode())) {
       if (node === targetNode) {
         if (node.nodeType === Node.TEXT_NODE) {
-          return total + targetOffset;
+          return total + Math.min(targetOffset, node.textContent.length);
         }
-        // Element node: sum children before targetOffset
         let sub = 0;
         for (let i = 0; i < Math.min(targetOffset, node.childNodes.length); i++) {
           sub += node.childNodes[i].textContent.length;
@@ -464,7 +616,6 @@ class LivePreviewEditor {
         return total + sub;
       }
       if (node.nodeType === Node.TEXT_NODE) {
-        // Check if targetNode is not an ancestor (TreeWalker visits ancestors before children)
         total += node.textContent.length;
       }
     }
@@ -550,7 +701,7 @@ class LivePreviewEditor {
     return { node: lineEl, offset: 0 };
   }
 
-  // --- Active Line Rule ---
+  // --- Active Line Rule (Only re-renders lines on line-change, NEVER while typing) ---
 
   _updateActiveLinesFromSelection() {
     if (this._isSyncing || this._isComposing) return;
@@ -579,12 +730,11 @@ class LivePreviewEditor {
     const newEnd = Math.max(sIdx, eIdx);
 
     if (newStart === this._activeStartLine && newEnd === this._activeEndLine) {
+      this._checkAutocomplete();
       return;
     }
 
-    // Save exact raw offsets before re-rendering lines (handles clicking into concealed lines!)
     const { start, end } = this.getSelectionOffsets();
-
     const prevStart = this._activeStartLine;
     const prevEnd = this._activeEndLine;
 
@@ -592,7 +742,7 @@ class LivePreviewEditor {
     this._activeEndLine = newEnd;
 
     this._isSyncing = true;
-    // Update previously active lines (conceal syntax)
+    // Conceal previously active lines
     if (prevStart !== -1) {
       for (let i = prevStart; i <= prevEnd; i++) {
         if (i < newStart || i > newEnd) {
@@ -601,23 +751,23 @@ class LivePreviewEditor {
         }
       }
     }
-    // Update newly active lines (reveal syntax)
+    // Reveal newly active lines as clean plain text (no nested spans to fight caret!)
     for (let i = newStart; i <= newEnd; i++) {
       if (i < prevStart || i > prevEnd || prevStart === -1) {
         const el = this.el.children[i];
-        if (el) this._populateLineElement(el, i);
+        if (el) this._populateActivePlainLine(el, i);
       }
     }
 
     this.setSelectionOffsets(start, end);
     this._isSyncing = false;
+    this._checkAutocomplete();
   }
 
   _spliceContent(start, end, insertText) {
     const newContent = this._content.slice(0, start) + insertText + this._content.slice(end);
     const newCursor = start + insertText.length;
 
-    const prevStates = this._blockStates;
     this._content = newContent;
     this._lines = newContent.split('\n');
     this._blockStates = this._computeBlockStates(this._lines);
@@ -633,6 +783,7 @@ class LivePreviewEditor {
 
     this._pushHistory(newContent, newCursor, newCursor, insertText.includes('\n'));
     this._emitInput();
+    this._checkAutocomplete();
   }
 
   _handleDomInput() {
@@ -640,7 +791,7 @@ class LivePreviewEditor {
 
     const { start, end } = this.getSelectionOffsets();
 
-    // Read lines from DOM
+    // Read lines from DOM without destroying active line DOM
     const domLines = [];
     for (let i = 0; i < this.el.children.length; i++) {
       const child = this.el.children[i];
@@ -668,33 +819,196 @@ class LivePreviewEditor {
     this._activeStartLine = Math.min(curStartLine, curEndLine);
     this._activeEndLine = Math.max(curStartLine, curEndLine);
 
-    // Check if any code-fence state changed
-    let blockStateChanged = lineCountChanged;
-    if (!blockStateChanged) {
+    if (lineCountChanged) {
+      // Only rebuild if browser natively split/merged lines unexpectedly
+      this._isSyncing = true;
+      this._renderAllLines();
+      this.setSelectionOffsets(start, end);
+      this._isSyncing = false;
+    } else {
+      // CRITICAL FIX: NEVER destroy or re-create DOM nodes of the active line(s)!
+      // Only update className on active line(s) for visual cues (e.g., heading size),
+      // and update non-active lines ONLY if a multi-line block state (code fence / progress) changed.
+      for (let i = this._activeStartLine; i <= this._activeEndLine; i++) {
+        const el = this.el.children[i];
+        if (el) {
+          const nextCls = this._computeLineClassName(i, true);
+          if (el.className !== nextCls) el.className = nextCls;
+        }
+      }
+
       for (let i = 0; i < this._blockStates.length; i++) {
-        if (!prevStates[i] || prevStates[i].type !== this._blockStates[i].type) {
-          blockStateChanged = true;
-          break;
+        if (i >= this._activeStartLine && i <= this._activeEndLine) continue;
+        const prevT = prevStates[i]?.type;
+        const nextT = this._blockStates[i]?.type;
+        const prevP = prevStates[i]?.inProgress;
+        const nextP = this._blockStates[i]?.inProgress;
+        if (prevT !== nextT || prevP !== nextP) {
+          const el = this.el.children[i];
+          if (el) this._populateLineElement(el, i);
+        }
+      }
+      this._updateEmptyClass();
+    }
+
+    this._pushHistory(newContent, start, end);
+    this._emitInput();
+    this._checkAutocomplete();
+  }
+
+  // --- Wikilink Autocomplete ([[) ---
+
+  _checkAutocomplete() {
+    if (!this._acPopup || document.activeElement !== this.el) {
+      this._hideAutocomplete();
+      return;
+    }
+
+    const { start, end } = this.getSelectionOffsets();
+    if (start !== end) {
+      this._hideAutocomplete();
+      return;
+    }
+
+    const { line, col } = this._globalToLineCol(start);
+    const lineText = this._lines[line] ?? '';
+    const beforeCursor = lineText.slice(0, col);
+    const openIdx = beforeCursor.lastIndexOf('[[');
+
+    if (openIdx === -1) {
+      this._hideAutocomplete();
+      return;
+    }
+
+    const between = beforeCursor.slice(openIdx + 2);
+    if (between.includes(']]') || between.includes('|')) {
+      this._hideAutocomplete();
+      return;
+    }
+
+    const query = between;
+    const allTitles = this.getNoteTitles() || [];
+    const matches = this._fuzzyFilterTitles(allTitles, query);
+
+    if (matches.length === 0) {
+      this._hideAutocomplete();
+      return;
+    }
+
+    this._acMatches = matches.slice(0, 10);
+    this._acSelectedIndex = Math.min(this._acSelectedIndex, this._acMatches.length - 1);
+    if (this._acSelectedIndex < 0) this._acSelectedIndex = 0;
+    this._acRange = { line, startCol: openIdx, endCol: col };
+
+    this._renderAutocompletePopup();
+  }
+
+  _fuzzyFilterTitles(titles, query) {
+    const q = query.trim().toLowerCase();
+    if (!q) return [...titles];
+
+    const scored = [];
+    for (const title of titles) {
+      const lower = title.toLowerCase();
+      if (lower.startsWith(q)) {
+        scored.push({ title, score: 300 - title.length });
+      } else if (lower.includes(q)) {
+        scored.push({ title, score: 200 - lower.indexOf(q) });
+      } else {
+        // Fuzzy subsequence match
+        let qi = 0;
+        let lastMatch = -1;
+        let gaps = 0;
+        for (let ti = 0; ti < lower.length && qi < q.length; ti++) {
+          if (lower[ti] === q[qi]) {
+            if (lastMatch !== -1) gaps += ti - lastMatch - 1;
+            lastMatch = ti;
+            qi++;
+          }
+        }
+        if (qi === q.length) {
+          scored.push({ title, score: 100 - gaps });
         }
       }
     }
 
-    this._isSyncing = true;
-    if (blockStateChanged) {
-      this._renderAllLines();
-    } else {
-      // Fast path: only re-render the active line(s)
-      for (let i = this._activeStartLine; i <= this._activeEndLine; i++) {
-        const el = this.el.children[i];
-        if (el) this._populateLineElement(el, i);
-      }
-      this._updateEmptyClass();
-    }
-    this.setSelectionOffsets(start, end);
-    this._isSyncing = false;
+    scored.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title));
+    return scored.map(s => s.title);
+  }
 
-    this._pushHistory(newContent, start, end);
-    this._emitInput();
+  _renderAutocompletePopup() {
+    this._acPopup.innerHTML = '';
+    this._acMatches.forEach((title, idx) => {
+      const item = document.createElement('div');
+      item.className = `wikilink-ac-item ${idx === this._acSelectedIndex ? 'selected' : ''}`;
+      item.textContent = title;
+      item.addEventListener('mousedown', e => {
+        e.preventDefault();
+        this._acceptAutocomplete(title);
+      });
+      this._acPopup.appendChild(item);
+    });
+
+    this._acPopup.classList.remove('hidden');
+
+    // Position near caret
+    const sel = window.getSelection();
+    let rect = null;
+    if (sel && sel.rangeCount > 0) {
+      const r = sel.getRangeAt(0).cloneRange();
+      r.collapse(true);
+      const rects = r.getClientRects();
+      if (rects.length > 0) {
+        rect = rects[0];
+      } else {
+        rect = r.getBoundingClientRect();
+      }
+    }
+    if (!rect || (rect.width === 0 && rect.height === 0 && rect.left === 0 && rect.top === 0)) {
+      const lineEl = this.el.children[this._acRange.line];
+      if (lineEl) rect = lineEl.getBoundingClientRect();
+    }
+
+    if (rect) {
+      const popupRect = this._acPopup.getBoundingClientRect();
+      const left = Math.min(Math.max(8, rect.left), window.innerWidth - popupRect.width - 12);
+      let top = rect.bottom + 6;
+      if (top + popupRect.height > window.innerHeight - 12) {
+        top = Math.max(8, rect.top - popupRect.height - 6);
+      }
+      this._acPopup.style.left = `${left}px`;
+      this._acPopup.style.top = `${top}px`;
+    }
+  }
+
+  _acceptAutocomplete(selectedTitle) {
+    if (!this._acRange) return;
+    const { line, startCol, endCol } = this._acRange;
+    const lineStartGlobal = this._lineColToGlobal(line, 0);
+    const replaceStart = lineStartGlobal + startCol;
+    let replaceEnd = lineStartGlobal + endCol;
+
+    // Consume auto-closed ']]' if already right after cursor
+    if (this._content.slice(replaceEnd, replaceEnd + 2) === ']]') {
+      replaceEnd += 2;
+    }
+
+    this._hideAutocomplete();
+    this._spliceContent(replaceStart, replaceEnd, `[[${selectedTitle}]]`);
+    this.el.focus();
+  }
+
+  _hideAutocomplete() {
+    if (this._acPopup) {
+      this._acPopup.classList.add('hidden');
+    }
+    this._acMatches = [];
+    this._acSelectedIndex = 0;
+    this._acRange = null;
+  }
+
+  _isAutocompleteOpen() {
+    return Boolean(this._acPopup && !this._acPopup.classList.contains('hidden') && this._acMatches.length > 0);
   }
 
   _initEvents() {
@@ -712,25 +1026,61 @@ class LivePreviewEditor {
     });
 
     this.el.addEventListener('keydown', e => {
-      // Undo / Redo
-      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
-        if (e.key.toLowerCase() === 'z') {
+      // Wikilink Autocomplete navigation takes priority when open
+      if (this._isAutocompleteOpen()) {
+        if (e.key === 'ArrowDown') {
           e.preventDefault();
-          if (e.shiftKey) {
-            this.redo();
-          } else {
-            this.undo();
-          }
+          this._acSelectedIndex = (this._acSelectedIndex + 1) % this._acMatches.length;
+          this._renderAutocompletePopup();
           return;
         }
-        if (e.key.toLowerCase() === 'y') {
+        if (e.key === 'ArrowUp') {
           e.preventDefault();
-          this.redo();
+          this._acSelectedIndex =
+            (this._acSelectedIndex - 1 + this._acMatches.length) % this._acMatches.length;
+          this._renderAutocompletePopup();
+          return;
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault();
+          const chosen = this._acMatches[this._acSelectedIndex];
+          if (chosen) this._acceptAutocomplete(chosen);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this._hideAutocomplete();
           return;
         }
       }
 
-      // Enter: deterministic newline insertion (avoids contenteditable div/span cloning quirks)
+      // Undo / Redo & Formatting shortcuts
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const k = e.key.toLowerCase();
+        if (k === 'z') {
+          e.preventDefault();
+          if (e.shiftKey) this.redo();
+          else this.undo();
+          return;
+        }
+        if (k === 'y') {
+          e.preventDefault();
+          this.redo();
+          return;
+        }
+        if (k === 'b') {
+          e.preventDefault();
+          this.wrapSelection('**', '**', 'bold');
+          return;
+        }
+        if (k === 'i') {
+          e.preventDefault();
+          this.wrapSelection('*', '*', 'italic');
+          return;
+        }
+      }
+
+      // Enter: deterministic newline insertion
       if (e.key === 'Enter') {
         e.preventDefault();
         const { start, end } = this.getSelectionOffsets();
@@ -819,6 +1169,12 @@ class LivePreviewEditor {
 
     // Conceal all lines when editor loses focus
     this.el.addEventListener('blur', () => {
+      setTimeout(() => {
+        if (document.activeElement !== this.el) {
+          this._hideAutocomplete();
+        }
+      }, 150);
+
       if (this._activeStartLine === -1 && this._activeEndLine === -1) return;
       const prevStart = this._activeStartLine;
       const prevEnd = this._activeEndLine;

@@ -51,7 +51,7 @@
 
   <!-- Main Container -->
   <div id="workspace">
-    <!-- Left Sidebar: File Navigation & Actions -->
+    <!-- Left Sidebar: Actions, Daily Calendar, File Tree & Tags -->
     <aside id="left-sidebar" class="sidebar">
       <!-- Quick Action Icons -->
       <div class="action-buttons-row">
@@ -67,6 +67,27 @@
           <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><circle cx="18" cy="18" r="3"/><circle cx="6" cy="18" r="3"/><line x1="8.5" y1="7.5" x2="15.5" y2="16.5"/><line x1="8.5" y1="16.5" x2="15.5" y2="7.5"/></svg>
           <span>Graph</span>
         </button>
+      </div>
+
+      <!-- Daily Note Calendar Mini-Widget (Collapsible) -->
+      <div class="sidebar-section calendar-section" id="calendar-section">
+        <div class="calendar-header-row" id="calendar-collapse-toggle" title="Toggle Daily Calendar">
+          <span class="section-title">CALENDAR</span>
+          <span id="calendar-chevron" class="calendar-chevron">▾</span>
+        </div>
+        <div id="calendar-body" class="calendar-body">
+          <div class="calendar-nav">
+            <button id="cal-prev-btn" class="cal-nav-btn" title="Previous Month">&lt;</button>
+            <span id="cal-month-label" class="cal-month-label">Month YYYY</span>
+            <button id="cal-next-btn" class="cal-nav-btn" title="Next Month">&gt;</button>
+          </div>
+          <div class="calendar-weekdays">
+            <span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span>
+          </div>
+          <div id="calendar-grid" class="calendar-grid">
+            <!-- Populated dynamically -->
+          </div>
+        </div>
       </div>
 
       <!-- File Tree Section -->
@@ -141,7 +162,10 @@
         <div id="graph-view-panel" class="view-panel hidden">
           <div class="graph-toolbar">
             <span class="graph-title">Interactive Vault Knowledge Graph</span>
-            <button id="close-graph-btn" class="pill-btn small">Close Graph</button>
+            <div class="graph-toolbar-controls">
+              <input type="text" id="graph-search-input" class="graph-search-input" placeholder="Filter or highlight nodes..." autocomplete="off" spellcheck="false">
+              <button id="close-graph-btn" class="pill-btn small">Close Graph</button>
+            </div>
           </div>
           <canvas id="graph-canvas"></canvas>
         </div>
@@ -151,6 +175,7 @@
       <footer id="status-bar">
         <span id="status-filename">No note open</span>
         <div class="status-right">
+          <span id="status-git" class="status-git" title="Git Vault Snapshot Status">✓ Synced</span>
           <span id="status-words">0 words</span>
           <span id="status-chars">0 chars</span>
           <span id="status-time">Saved</span>
@@ -161,33 +186,52 @@
     <!-- Right Resizer Splitter -->
     <div id="right-resizer" class="sidebar-resizer" title="Drag to resize right sidebar"></div>
 
-    <!-- Right Sidebar: Outline, Links, Backlinks, Tags -->
+    <!-- Right Sidebar: Inspector (Outline, Links, Backlinks, Tags) & Git History -->
     <aside id="right-sidebar" class="sidebar">
-      <div class="sidebar-section">
-        <div class="section-title">OUTLINE</div>
-        <ul id="outline-list" class="outline-list">
-          <li class="empty-state">No headings in this note</li>
-        </ul>
+      <div class="right-sidebar-tabs">
+        <button id="rs-tab-inspector" class="rs-tab active" data-tab="inspector">Inspector</button>
+        <button id="rs-tab-history" class="rs-tab" data-tab="history">History</button>
       </div>
 
-      <div class="sidebar-section">
-        <div class="section-title">OUTGOING LINKS</div>
-        <ul id="outgoing-links-list" class="links-list">
-          <li class="empty-state">No links in this note</li>
-        </ul>
+      <div id="rs-panel-inspector" class="rs-panel">
+        <div class="sidebar-section">
+          <div class="section-title">OUTLINE</div>
+          <ul id="outline-list" class="outline-list">
+            <li class="empty-state">No headings in this note</li>
+          </ul>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-title">OUTGOING LINKS</div>
+          <ul id="outgoing-links-list" class="links-list">
+            <li class="empty-state">No links in this note</li>
+          </ul>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-title">BACKLINKS</div>
+          <ul id="backlinks-list" class="links-list">
+            <li class="empty-state">No notes link here</li>
+          </ul>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-title">NOTE TAGS</div>
+          <div id="note-tags-list" class="tags-container">
+            <span class="empty-state">No tags</span>
+          </div>
+        </div>
       </div>
 
-      <div class="sidebar-section">
-        <div class="section-title">BACKLINKS</div>
-        <ul id="backlinks-list" class="links-list">
-          <li class="empty-state">No notes link here</li>
-        </ul>
-      </div>
-
-      <div class="sidebar-section">
-        <div class="section-title">NOTE TAGS</div>
-        <div id="note-tags-list" class="tags-container">
-          <span class="empty-state">No tags</span>
+      <div id="rs-panel-history" class="rs-panel hidden">
+        <div class="sidebar-section">
+          <div class="history-header-row">
+            <div class="section-title">GIT SNAPSHOTS</div>
+            <button id="git-snapshot-now-btn" class="toolbar-icon-btn" title="Create Git Snapshot Now">📸</button>
+          </div>
+          <ul id="history-list" class="history-list">
+            <li class="empty-state">No snapshots yet</li>
+          </ul>
         </div>
       </div>
     </aside>
@@ -213,14 +257,14 @@
     </div>
   </div>
 
-  <!-- Lightweight Input Modal (Folder / Note creation) -->
+  <!-- Lightweight Input Modal (Folder / Note creation / Rename) -->
   <div id="input-modal-backdrop" class="modal-backdrop hidden">
     <div id="input-modal" class="modal-card input-modal-card">
       <div class="input-modal-title" id="input-modal-title">New Folder</div>
       <input type="text" id="input-modal-field" class="input-modal-field" placeholder="Enter name..." autocomplete="off">
       <div class="input-modal-actions">
         <button id="input-modal-cancel" class="pill-btn small">Cancel</button>
-        <button id="input-modal-confirm" class="pill-btn small primary">Create</button>
+        <button id="input-modal-confirm" class="pill-btn small primary">Confirm</button>
       </div>
     </div>
   </div>

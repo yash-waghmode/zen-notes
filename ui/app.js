@@ -1,4 +1,4 @@
-// Zen Notes v0.2 - Main Application Logic, Tauri v2 Disk Storage & Wikilink/Backlink Engine
+// Zen Notes v0.3 - Main Application Logic, Tauri v2 Disk Storage, Git Snapshots & Markdown Engine
 
 class ZenApp {
   constructor() {
@@ -18,10 +18,23 @@ class ZenApp {
     this.vaultDir = null;
     this.saveTimers = new Map();
     this.pendingSaves = new Map();
+    this.gitSnapshotTimer = null;
     this.vaultUnlisten = null;
     this.isSyncingVault = false;
     this.syncQueued = false;
     this.isRenaming = false;
+
+    // Daily Calendar state
+    const now = new Date();
+    this.calendarYear = now.getFullYear();
+    this.calendarMonth = now.getMonth();
+    this.calendarCollapsed = localStorage.getItem('zen_notes_cal_collapsed') === '1';
+
+    // Right sidebar active tab ('inspector' | 'history')
+    this.rightSidebarTab = 'inspector';
+
+    // Browser fallback snapshot history: { [noteTitle]: Array<{ hash, short_hash, date, message, content }> }
+    this.browserSnapshots = {};
 
     this.initTheme();
     this.initElements();
@@ -88,6 +101,17 @@ class ZenApp {
       this.sortSelect.value = this.sortBy;
     }
 
+    // Calendar elements
+    this.calendarSectionEl = document.getElementById('calendar-section');
+    this.calendarBodyEl = document.getElementById('calendar-body');
+    this.calendarChevronEl = document.getElementById('calendar-chevron');
+    this.calMonthLabelEl = document.getElementById('cal-month-label');
+    this.calGridEl = document.getElementById('calendar-grid');
+    if (this.calendarCollapsed) {
+      this.calendarBodyEl?.classList.add('collapsed');
+      if (this.calendarChevronEl) this.calendarChevronEl.textContent = '▸';
+    }
+
     this.tabsContainerEl = document.getElementById('tabs-container');
     this.noteHeaderEl = document.getElementById('note-header');
     this.breadcrumbsEl = document.getElementById('note-breadcrumbs');
@@ -96,18 +120,27 @@ class ZenApp {
     this.editorContainer = document.getElementById('markdown-editor');
     this.markdownInput = new LivePreviewEditor(this.editorContainer, {
       onInput: () => this.saveCurrentNote(),
-      onOpenWikilink: (target, opts) => this.openNote(target, opts)
+      onOpenWikilink: (target, opts) => this.openNote(target, opts),
+      getNoteTitles: () => Object.keys(this.notes)
     });
     this.markdownOutput = document.getElementById('markdown-output');
     this.editorView = document.getElementById('editor-view');
     this.renderedView = document.getElementById('rendered-view');
     this.graphViewPanel = document.getElementById('graph-view-panel');
+    this.graphSearchInput = document.getElementById('graph-search-input');
 
     this.outlineListEl = document.getElementById('outline-list');
     this.outgoingListEl = document.getElementById('outgoing-links-list');
     this.backlinksListEl = document.getElementById('backlinks-list');
     this.noteTagsListEl = document.getElementById('note-tags-list');
     this.globalTagsEl = document.getElementById('tags-cloud');
+
+    // Right sidebar tabs & history
+    this.rsTabInspector = document.getElementById('rs-tab-inspector');
+    this.rsTabHistory = document.getElementById('rs-tab-history');
+    this.rsPanelInspector = document.getElementById('rs-panel-inspector');
+    this.rsPanelHistory = document.getElementById('rs-panel-history');
+    this.historyListEl = document.getElementById('history-list');
 
     this.searchModal = document.getElementById('search-modal-backdrop');
     this.searchInput = document.getElementById('modal-search-input');
@@ -121,6 +154,7 @@ class ZenApp {
     this.contextMenuEl = document.getElementById('context-menu');
 
     this.statusFilename = document.getElementById('status-filename');
+    this.statusGit = document.getElementById('status-git');
     this.statusWords = document.getElementById('status-words');
     this.statusChars = document.getElementById('status-chars');
     this.statusTime = document.getElementById('status-time');
@@ -255,6 +289,7 @@ class ZenApp {
       this.vaultLabel.textContent = 'Zen Vault (Browser)';
       this.vaultLabel.title = 'In-browser fallback storage (localStorage)';
     }
+    this.setGitStatus('✓ Synced', 'synced', 'Browser Snapshot Sync');
 
     const loaded = this.loadBrowserVault();
     if (!loaded) {
@@ -262,13 +297,13 @@ class ZenApp {
       this.persistBrowserVault();
     }
 
-    // Expand non-archive top-level folders by default
     for (const f of this.folders) {
       if (!f.startsWith('_archive')) {
         this.expandedFolders.add(f);
       }
     }
 
+    this.renderCalendar();
     this.renderFileList();
     this.renderTabs();
     if (this.openTabs.length > 0) {
@@ -287,8 +322,9 @@ class ZenApp {
 
       this.notes = parsed.notes;
       this.folders = new Set(Array.isArray(parsed.folders) ? parsed.folders : []);
+      this.browserSnapshots =
+        parsed.snapshots && typeof parsed.snapshots === 'object' ? parsed.snapshots : {};
 
-      // Ensure folder entries exist for all notes
       for (const note of Object.values(this.notes)) {
         if (note.folder) {
           this.addFolderAncestors(note.folder);
@@ -322,7 +358,8 @@ class ZenApp {
         JSON.stringify({
           notes: this.notes,
           folders: Array.from(this.folders),
-          openTabs: this.openTabs
+          openTabs: this.openTabs,
+          snapshots: this.browserSnapshots
         })
       );
     } catch (err) {
@@ -350,6 +387,15 @@ class ZenApp {
       this.vaultLabel.title = vaultDir;
     }
 
+    // Initialize Git repository automatically
+    try {
+      await this.invoke('init_git_repo', { vaultDir });
+      this.setGitStatus('✓ Synced', 'synced', 'Git repository initialized');
+    } catch (err) {
+      console.warn('Git init warning:', err);
+      this.setGitStatus('Git N/A', 'warn', String(err));
+    }
+
     let [metadataList, folderList] = await Promise.all([
       this.invoke('list_vault_notes', { vaultDir }),
       this.invoke('list_vault_folders', { vaultDir })
@@ -358,7 +404,7 @@ class ZenApp {
     if (metadataList.length === 0 && !localStorage.getItem('zen_notes_vault_seeded')) {
       const today = this.getTodayDateString();
       const welcomeTitle = 'Welcome to Zen Notes';
-      const welcomeContent = `# Welcome to Zen Notes\n\nYour notes are saved directly as Markdown (\`.md\`) files in:\n\`${vaultDir}\`\n\n## Core Features Available\n- **Instant Wikilinks**: Jump between notes using [[Daily ${today}]].\n- **Zero-Fatigue Notes**: Click **New Note** to immediately start writing without naming fatigue.\n- **Interactive Graph**: Press the **Graph** button to see your knowledge network.\n- **Backlink Detection**: Check the right sidebar to see which notes link to each other.\n\n#zen #productivity\n`;
+      const welcomeContent = `# Welcome to Zen Notes\n\nYour notes are saved directly as Markdown (\`.md\`) files in:\n\`${vaultDir}\`\n\n## Core Features\n- **Instant Wikilinks**: Type \`[[\` to autocomplete, or jump to [[Daily ${today}]].\n- **Progress Callouts**: Track tasks dynamically.\n\n> [!progress]\n- [x] Initialize Zen Notes v0.3\n- [ ] Explore Daily Calendar & Graph View\n- [ ] Test Git Snapshots\n> [!end]\n\n#zen #productivity\n`;
       const filePath = await this.invoke('create_note', {
         vaultDir,
         title: welcomeTitle,
@@ -370,6 +416,7 @@ class ZenApp {
         this.invoke('list_vault_notes', { vaultDir }),
         this.invoke('list_vault_folders', { vaultDir })
       ]);
+      this.scheduleGitSnapshot(welcomeTitle);
     }
 
     this.folders = new Set(Array.isArray(folderList) ? folderList : []);
@@ -413,6 +460,7 @@ class ZenApp {
     this.historyIndex = -1;
     this.updateNavButtons();
 
+    this.renderCalendar();
     this.renderFileList();
     this.renderTabs();
 
@@ -551,6 +599,7 @@ class ZenApp {
       }
 
       this.updateStats();
+      this.renderCalendar();
       this.renderFileList();
       this.renderTabs();
       this.renderRightSidebar();
@@ -606,8 +655,9 @@ class ZenApp {
       'Welcome to Zen Notes': {
         title: 'Welcome to Zen Notes',
         folder: '',
+        relPath: 'Welcome to Zen Notes.md',
         modified: now,
-        content: `# Welcome to Zen Notes\n\nA lightning-fast, high-contrast note-taking app crafted for Arch Linux.\n\n## Core Features Available\n- **Instant Wikilinks**: Jump between notes using [[Architecture Overview]] or [[Daily ${today}]].\n- **Zero-Fatigue Notes**: Click **New Note** to immediately start writing without naming fatigue.\n- **Interactive Graph**: Press the **Graph** button to see your knowledge network.\n- **Backlink Detection**: Check the right sidebar to see which notes link to each other.\n\n## Keyboard Shortcuts\n- \`Ctrl+O\` or \`Ctrl+K\`: Centered quick-switcher & vault search\n- \`Ctrl+E\`: Toggle Edit / Rendered View\n- \`Alt+Left\` / \`Ctrl+[\`: Navigate Back\n- \`Alt+Right\` / \`Ctrl+]\`: Navigate Forward\n- \`Ctrl+\\\`: Toggle Left Sidebar\n- \`Ctrl+Shift+\\\`: Toggle Right Sidebar\n\n#zen #productivity #archlinux\n`,
+        content: `# Welcome to Zen Notes\n\nA lightning-fast, high-contrast note-taking app crafted for Arch Linux.\n\n## Core Features in v0.3\n- **Instant Wikilinks**: Type \`[[\` to autocomplete, or jump to [[Architecture Overview]] or [[Daily ${today}]].\n- **Dynamic Progress Callout**: Track tasks live in View Mode.\n\n> [!progress]\n- [x] Fix zero-lag editor typing\n- [ ] Explore Daily Note Calendar\n- [ ] Check Git History snapshots\n> [!end]\n\n## Comparison Table\n| Feature | v0.2 | v0.3 |\n| --- | --- | --- |\n| Editor Input | Re-render | Zero-lag native |\n| Git Snapshots | None | Auto-commit |\n| Tables & Callouts | Plain | Styled & Interactive |\n\n#zen #productivity #archlinux\n`,
         outlinks: ['Architecture Overview', `Daily ${today}`],
         backlinks: [],
         tags: ['#zen', '#productivity', '#archlinux']
@@ -615,6 +665,7 @@ class ZenApp {
       'Architecture Overview': {
         title: 'Architecture Overview',
         folder: 'Projects/Core',
+        relPath: 'Projects/Core/Architecture Overview.md',
         modified: now - 120,
         content: `# Architecture Overview\n\nUnlike Obsidian which bundles a 24MB ASAR with Chromium and WebGL overhead, Zen Notes is built for maximum responsiveness on dual-core hardware.\n\n## Links\n- [[Welcome to Zen Notes]]\n- [[Hardware Optimization]]\n\n#architecture #performance`,
         outlinks: ['Welcome to Zen Notes', 'Hardware Optimization'],
@@ -624,6 +675,7 @@ class ZenApp {
       'Hardware Optimization': {
         title: 'Hardware Optimization',
         folder: 'Projects',
+        relPath: 'Projects/Hardware Optimization.md',
         modified: now - 240,
         content: `# Hardware Optimization\n\nTuned for **1366x768** WLED TN panel:\n- Pitch black background (\`#000000\`) prevents backlight glow bleed.\n- Warm parchment light mode (\`#f4efe6\`) for glare-free daytime reading.\n- Zero unnecessary background polling or CPU churn.\n\nBack to [[Architecture Overview]]\n\n#hardware #display`,
         outlinks: ['Architecture Overview'],
@@ -633,8 +685,9 @@ class ZenApp {
       [`Daily ${today}`]: {
         title: `Daily ${today}`,
         folder: 'Daily',
+        relPath: `Daily/Daily ${today}.md`,
         modified: now - 60,
-        content: `# Daily Note — ${today}\n\n## Tasks for today\n- [ ] Explore Zen Notes v0.2\n- [ ] Link notes together with [[Welcome to Zen Notes]]\n\n## Quick Log\n- Organized notes into nested folders\n\n#daily`,
+        content: `# Daily Note — ${today}\n\n## Tasks for today\n- [ ] Explore Zen Notes v0.3\n- [ ] Link notes together with [[Welcome to Zen Notes]]\n\n## Quick Log\n- Organized notes into nested folders\n\n#daily`,
         outlinks: ['Welcome to Zen Notes'],
         backlinks: ['Welcome to Zen Notes'],
         tags: ['#daily']
@@ -655,6 +708,65 @@ class ZenApp {
     const dateStr = this.getTodayDateString();
     const timeStr = `${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
     return `Note ${dateStr} ${timeStr}`;
+  }
+
+  // =========================================================================
+  // Daily Note Calendar Mini-Widget
+  // =========================================================================
+
+  renderCalendar() {
+    if (!this.calMonthLabelEl || !this.calGridEl) return;
+
+    const monthNames = [
+      'January', 'February', 'March', 'April', 'May', 'June',
+      'July', 'August', 'September', 'October', 'November', 'December'
+    ];
+    this.calMonthLabelEl.textContent = `${monthNames[this.calendarMonth]} ${this.calendarYear}`;
+    this.calGridEl.innerHTML = '';
+
+    const firstDay = new Date(this.calendarYear, this.calendarMonth, 1).getDay();
+    const daysInMonth = new Date(this.calendarYear, this.calendarMonth + 1, 0).getDate();
+    const todayStr = this.getTodayDateString();
+
+    for (let i = 0; i < firstDay; i++) {
+      const blank = document.createElement('span');
+      blank.className = 'cal-cell cal-empty';
+      this.calGridEl.appendChild(blank);
+    }
+
+    for (let day = 1; day <= daysInMonth; day++) {
+      const dateStr = `${this.calendarYear}-${String(this.calendarMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
+      const dailyTitle = `Daily ${dateStr}`;
+      const hasNote = Boolean(this.notes[dailyTitle]);
+      const isToday = dateStr === todayStr;
+
+      const btn = document.createElement('button');
+      btn.className = 'cal-cell cal-day';
+      if (isToday) btn.classList.add('is-today');
+      if (hasNote) btn.classList.add('has-note');
+      if (this.activeNote === dailyTitle) btn.classList.add('is-active');
+
+      btn.textContent = String(day);
+      btn.title = hasNote ? `Open ${dailyTitle}` : `Create ${dailyTitle}`;
+
+      if (hasNote) {
+        const dot = document.createElement('span');
+        dot.className = 'cal-dot';
+        btn.appendChild(dot);
+      }
+
+      btn.addEventListener('click', () => {
+        this.openDailyNoteForDate(dateStr);
+      });
+
+      this.calGridEl.appendChild(btn);
+    }
+  }
+
+  async openDailyNoteForDate(dateStr) {
+    const dailyTitle = `Daily ${dateStr}`;
+    const template = `# Daily Note — ${dateStr}\n\n## Tasks\n- [ ] \n\n## Notes\n\n#daily`;
+    await this.openNote(dailyTitle, { initialContent: template, folder: 'Daily' });
   }
 
   // =========================================================================
@@ -764,7 +876,6 @@ class ZenApp {
 
   sortFolderNodes(folderNodes) {
     return folderNodes.sort((a, b) => {
-      // Always keep _archive at the bottom for clarity
       if (a.path === '_archive' && b.path !== '_archive') return 1;
       if (b.path === '_archive' && a.path !== '_archive') return -1;
       const cmp = a.name.toLowerCase().localeCompare(b.name.toLowerCase());
@@ -849,6 +960,7 @@ class ZenApp {
           this.showContextMenu(e.clientX, e.clientY, {
             type: 'folder',
             path: folderNode.path,
+            name: folderNode.name,
             isArchive
           });
         });
@@ -937,7 +1049,7 @@ class ZenApp {
   }
 
   async createSubfolder(parentFolder = '') {
-    const label = parentFolder ? `New Subfolder in "${parentFolder}"` : 'New Folder';
+    const label = parentFolder ? `New Folder in "${parentFolder}"` : 'New Folder';
     const name = await this.promptInputModal(label, 'Folder name...');
     if (!name) return;
 
@@ -987,6 +1099,192 @@ class ZenApp {
     this.markdownInput.focus();
   }
 
+  async renameFolderPrompt(folderPath, currentName) {
+    const newName = await this.promptInputModal(
+      `Rename Folder "${currentName}"`,
+      'New folder name...',
+      currentName
+    );
+    if (!newName || newName.trim() === currentName) return;
+
+    const cleanName = this.sanitizeTitle(newName);
+    if (!cleanName || cleanName === currentName) return;
+
+    const parentPrefix = folderPath.includes('/')
+      ? folderPath.slice(0, folderPath.lastIndexOf('/'))
+      : '';
+    const newFolderPath = parentPrefix ? `${parentPrefix}/${cleanName}` : cleanName;
+
+    if (this.isTauri && this.vaultDir) {
+      try {
+        await this.flushAllSaves();
+        await this.invoke('rename_folder', {
+          vaultDir: this.vaultDir,
+          oldRelPath: folderPath,
+          newName: cleanName
+        });
+        await this.syncVaultFromDisk();
+      } catch (err) {
+        console.error('Failed to rename folder:', err);
+        if (this.statusTime) this.statusTime.textContent = String(err);
+      }
+      return;
+    }
+
+    // Browser fallback
+    const nextFolders = new Set();
+    for (const f of this.folders) {
+      if (f === folderPath) nextFolders.add(newFolderPath);
+      else if (f.startsWith(`${folderPath}/`)) nextFolders.add(`${newFolderPath}${f.slice(folderPath.length)}`);
+      else nextFolders.add(f);
+    }
+    this.folders = nextFolders;
+    for (const note of Object.values(this.notes)) {
+      if (note.folder === folderPath) {
+        note.folder = newFolderPath;
+        note.relPath = `${newFolderPath}/${note.title}.md`;
+      } else if (note.folder && note.folder.startsWith(`${folderPath}/`)) {
+        note.folder = `${newFolderPath}${note.folder.slice(folderPath.length)}`;
+        note.relPath = `${note.folder}/${note.title}.md`;
+      }
+    }
+    this.persistBrowserVault();
+    this.renderFileList();
+    this.updateNoteHeader();
+  }
+
+  async renameNotePrompt(oldTitle) {
+    const newTitle = await this.promptInputModal(
+      `Rename Note "${oldTitle}"`,
+      'New note title...',
+      oldTitle
+    );
+    if (!newTitle || newTitle.trim() === oldTitle) return;
+    await this.renameNoteByTitle(oldTitle, newTitle);
+  }
+
+  async duplicateNote(title) {
+    const note = this.notes[title];
+    if (!note) return;
+
+    if (this.isTauri && this.vaultDir && note.filePath) {
+      try {
+        await this.flushNoteSave(title);
+        const meta = await this.invoke('duplicate_note', {
+          vaultDir: this.vaultDir,
+          filePath: note.filePath
+        });
+        await this.syncVaultFromDisk();
+        await this.openNote(meta.title, { newTab: true });
+      } catch (err) {
+        console.error('Failed to duplicate note:', err);
+      }
+      return;
+    }
+
+    // Browser fallback
+    let copyTitle = `${title} Copy`;
+    let idx = 2;
+    while (this.notes[copyTitle]) {
+      copyTitle = `${title} Copy ${idx++}`;
+    }
+    const now = Math.floor(Date.now() / 1000);
+    const { outlinks, tags } = this.parseMetadata(note.content);
+    this.notes[copyTitle] = {
+      title: copyTitle,
+      folder: note.folder || '',
+      relPath: note.folder ? `${note.folder}/${copyTitle}.md` : `${copyTitle}.md`,
+      modified: now,
+      content: note.content,
+      outlinks,
+      backlinks: [],
+      tags
+    };
+    this.updateGraphLinks();
+    this.persistBrowserVault();
+    this.renderFileList();
+    this.renderCalendar();
+    await this.openNote(copyTitle, { newTab: true });
+  }
+
+  async deleteItemPermanently(type, identifier) {
+    const label = type === 'folder' ? `folder "${identifier}"` : `note "${identifier}"`;
+    const confirmText = await this.promptInputModal(
+      `Delete ${label} permanently?`,
+      'Type DELETE to confirm',
+      'DELETE'
+    );
+    if (confirmText !== 'DELETE') return;
+
+    if (type === 'note') {
+      const note = this.notes[identifier];
+      if (!note) return;
+      const relPath = note.relPath || (note.folder ? `${note.folder}/${identifier}.md` : `${identifier}.md`);
+
+      if (this.isTauri && this.vaultDir) {
+        try {
+          await this.flushNoteSave(identifier);
+          await this.invoke('delete_permanently', { vaultDir: this.vaultDir, relPath });
+          await this.syncVaultFromDisk();
+        } catch (err) {
+          console.error('Failed to delete note:', err);
+        }
+        return;
+      }
+
+      delete this.notes[identifier];
+      this.closeTab(identifier);
+      this.updateGraphLinks();
+      this.persistBrowserVault();
+      this.renderFileList();
+      this.renderCalendar();
+    } else if (type === 'folder') {
+      if (this.isTauri && this.vaultDir) {
+        try {
+          await this.flushAllSaves();
+          await this.invoke('delete_permanently', { vaultDir: this.vaultDir, relPath: identifier });
+          await this.syncVaultFromDisk();
+        } catch (err) {
+          console.error('Failed to delete folder:', err);
+        }
+        return;
+      }
+
+      const nextFolders = new Set();
+      for (const f of this.folders) {
+        if (f !== identifier && !f.startsWith(`${identifier}/`)) {
+          nextFolders.add(f);
+        }
+      }
+      this.folders = nextFolders;
+      for (const [nTitle, nObj] of Object.entries(this.notes)) {
+        if (nObj.folder === identifier || (nObj.folder && nObj.folder.startsWith(`${identifier}/`))) {
+          delete this.notes[nTitle];
+          this.openTabs = this.openTabs.filter(t => t !== nTitle);
+        }
+      }
+      if (this.activeNote && !this.notes[this.activeNote]) {
+        this.activeNote = this.openTabs[0] || Object.keys(this.notes)[0] || null;
+        if (this.activeNote) await this.openNote(this.activeNote);
+        else this.renderEmptyEditorState();
+      }
+      this.updateGraphLinks();
+      this.persistBrowserVault();
+      this.renderFileList();
+      this.renderTabs();
+      this.renderCalendar();
+    }
+  }
+
+  async copyToClipboard(text, feedback = 'Copied to clipboard') {
+    try {
+      await navigator.clipboard.writeText(text);
+      if (this.statusTime) this.statusTime.textContent = feedback;
+    } catch (err) {
+      console.warn('Clipboard write failed:', err);
+    }
+  }
+
   async archiveNote(title) {
     const note = this.notes[title];
     if (!note) return;
@@ -1003,10 +1301,10 @@ class ZenApp {
       return;
     }
 
-    // Browser fallback
     const archiveFolder = '_archive';
     this.addFolderAncestors(archiveFolder);
     note.folder = archiveFolder;
+    note.relPath = `_archive/${title}.md`;
     note.modified = Math.floor(Date.now() / 1000);
     this.persistBrowserVault();
     this.renderFileList();
@@ -1027,7 +1325,6 @@ class ZenApp {
       return;
     }
 
-    // Browser fallback: move folder & descendant folders/notes under _archive
     const folderName = folderPath.split('/').filter(Boolean).pop();
     const targetPrefix = `_archive/${folderName}`;
 
@@ -1047,8 +1344,10 @@ class ZenApp {
     for (const note of Object.values(this.notes)) {
       if (note.folder === folderPath) {
         note.folder = targetPrefix;
+        note.relPath = `${targetPrefix}/${note.title}.md`;
       } else if (note.folder && note.folder.startsWith(`${folderPath}/`)) {
         note.folder = `${targetPrefix}${note.folder.slice(folderPath.length)}`;
+        note.relPath = `${note.folder}/${note.title}.md`;
       }
     }
 
@@ -1058,7 +1357,7 @@ class ZenApp {
   }
 
   // =========================================================================
-  // Context Menu & Input Modal
+  // Obsidian-Style Right-Click Context Menus (File Tree & Editor)
   // =========================================================================
 
   showContextMenu(x, y, target) {
@@ -1066,39 +1365,154 @@ class ZenApp {
     const items = [];
 
     if (target.type === 'folder') {
-      items.push({
-        label: '📄 New Note Here',
-        onClick: () => this.createNoteInFolder(target.path)
-      });
-      items.push({
-        label: '📁 New Subfolder',
-        onClick: () => this.createSubfolder(target.path)
-      });
+      items.push(
+        { label: '📄 New Note Here', onClick: () => this.createNoteInFolder(target.path) },
+        { label: '📁 New Folder Here', onClick: () => this.createSubfolder(target.path) },
+        { label: '✏️ Rename Folder', onClick: () => this.renameFolderPrompt(target.path, target.name) },
+        { divider: true },
+        {
+          label: '📋 Copy Path',
+          onClick: () =>
+            this.copyToClipboard(
+              this.vaultDir ? `${this.vaultDir}/${target.path}` : target.path,
+              'Path copied'
+            )
+        },
+        {
+          label: '📋 Copy Relative Path',
+          onClick: () => this.copyToClipboard(target.path, 'Relative path copied')
+        },
+        { divider: true }
+      );
       if (!target.isArchive) {
         items.push({
           label: '📦 Move to Archive',
-          danger: true,
           onClick: () => this.archiveFolder(target.path)
         });
       }
-    } else if (target.type === 'note') {
       items.push({
-        label: '📑 Open in New Tab',
-        onClick: () => this.openNote(target.title, { newTab: true })
+        label: '🗑️ Delete Permanently',
+        danger: true,
+        onClick: () => this.deleteItemPermanently('folder', target.path)
       });
+    } else if (target.type === 'note') {
+      const note = this.notes[target.title];
+      const relPath =
+        note?.relPath || (note?.folder ? `${note.folder}/${target.title}.md` : `${target.title}.md`);
+      const fullPath = note?.filePath || relPath;
+
+      items.push(
+        { label: '📑 Open in New Tab', onClick: () => this.openNote(target.title, { newTab: true }) },
+        { label: '✏️ Rename Note', onClick: () => this.renameNotePrompt(target.title) },
+        { label: '🧬 Duplicate Note', onClick: () => this.duplicateNote(target.title) },
+        { divider: true },
+        { label: '📋 Copy Path', onClick: () => this.copyToClipboard(fullPath, 'Path copied') },
+        { label: '📋 Copy Relative Path', onClick: () => this.copyToClipboard(relPath, 'Relative path copied') },
+        { divider: true }
+      );
       if (!target.isArchive) {
         items.push({
           label: '📦 Move to Archive',
-          danger: true,
           onClick: () => this.archiveNote(target.title)
         });
       }
+      items.push({
+        label: '🗑️ Delete Permanently',
+        danger: true,
+        onClick: () => this.deleteItemPermanently('note', target.title)
+      });
+    } else if (target.type === 'editor') {
+      const selected = this.markdownInput.getSelectedText();
+      items.push(
+        {
+          label: '✂️ Cut',
+          shortcut: 'Ctrl+X',
+          onClick: async () => {
+            if (selected) {
+              await this.copyToClipboard(selected, 'Cut');
+              this.markdownInput.insertAtCursor('');
+            }
+          }
+        },
+        {
+          label: '📋 Copy',
+          shortcut: 'Ctrl+C',
+          onClick: async () => {
+            if (selected) await this.copyToClipboard(selected, 'Copied');
+          }
+        },
+        {
+          label: '📥 Paste',
+          shortcut: 'Ctrl+V',
+          onClick: async () => {
+            try {
+              const text = await navigator.clipboard.readText();
+              if (text) this.markdownInput.insertAtCursor(text.replace(/\r\n/g, '\n'));
+            } catch (err) {
+              console.warn('Clipboard read failed:', err);
+            }
+          }
+        },
+        { divider: true },
+        {
+          label: '🔗 Insert Wikilink',
+          shortcut: '[[...]]',
+          onClick: () => this.markdownInput.wrapSelection('[[', ']]', '')
+        },
+        {
+          label: '📊 Insert Table (3×3)',
+          onClick: () =>
+            this.markdownInput.insertAtCursor(
+              '\n| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n| Cell 1 | Cell 2 | Cell 3 |\n| Cell 4 | Cell 5 | Cell 6 |\n'
+            )
+        },
+        {
+          label: '⚡ Insert Progress Callout',
+          onClick: () =>
+            this.markdownInput.insertAtCursor(
+              '\n> [!progress]\n- [x] Completed task\n- [ ] Pending task\n- [ ] Another task\n> [!end]\n'
+            )
+        },
+        { divider: true },
+        {
+          label: 'B  Bold',
+          shortcut: 'Ctrl+B',
+          onClick: () => this.markdownInput.wrapSelection('**', '**', 'bold')
+        },
+        {
+          label: 'I  Italic',
+          shortcut: 'Ctrl+I',
+          onClick: () => this.markdownInput.wrapSelection('*', '*', 'italic')
+        },
+        {
+          label: 'S  Strikethrough',
+          onClick: () => this.markdownInput.wrapSelection('~~', '~~', 'text')
+        },
+        {
+          label: '<> Code',
+          onClick: () => this.markdownInput.wrapSelection('`', '`', 'code')
+        }
+      );
     }
 
     for (const item of items) {
+      if (item.divider) {
+        const div = document.createElement('div');
+        div.className = 'context-menu-divider';
+        this.contextMenuEl.appendChild(div);
+        continue;
+      }
       const btn = document.createElement('button');
       btn.className = `context-menu-item ${item.danger ? 'danger' : ''}`;
-      btn.textContent = item.label;
+      const labelSpan = document.createElement('span');
+      labelSpan.textContent = item.label;
+      btn.appendChild(labelSpan);
+      if (item.shortcut) {
+        const kbd = document.createElement('span');
+        kbd.className = 'context-menu-shortcut';
+        kbd.textContent = item.shortcut;
+        btn.appendChild(kbd);
+      }
       btn.addEventListener('click', () => {
         this.hideContextMenu();
         item.onClick();
@@ -1298,6 +1712,7 @@ class ZenApp {
             tags
           };
           if (folderRelPath) this.addFolderAncestors(folderRelPath);
+          this.scheduleGitSnapshot(title);
         } catch (err) {
           console.error(`Failed to create note '${title}' on disk:`, err);
           return;
@@ -1306,6 +1721,7 @@ class ZenApp {
         this.notes[title] = {
           title,
           folder: folderRelPath,
+          relPath: folderRelPath ? `${folderRelPath}/${title}.md` : `${title}.md`,
           modified: now,
           content,
           outlinks,
@@ -1313,11 +1729,13 @@ class ZenApp {
           tags
         };
         if (folderRelPath) this.addFolderAncestors(folderRelPath);
+        this.recordBrowserSnapshot(title, content);
         this.persistBrowserVault();
       }
 
       this.updateGraphLinks();
       this.renderFileList();
+      this.renderCalendar();
     } else if (
       this.isTauri &&
       this.notes[title].filePath &&
@@ -1337,11 +1755,9 @@ class ZenApp {
       }
     }
 
-    // Browser-style single-tab workflow vs New Tab
     if (this.openTabs.includes(title)) {
-      // Already open in a tab: activate it
+      // Already open
     } else if (!newTab && this.activeNote && this.openTabs.includes(this.activeNote)) {
-      // Replace the current active tab in-place
       const idx = this.openTabs.indexOf(this.activeNote);
       this.openTabs[idx] = title;
     } else {
@@ -1355,7 +1771,6 @@ class ZenApp {
       this.updateNavButtons();
     }
 
-    // Expand parent folders so active note is visible in tree
     if (this.notes[title].folder) {
       const parts = this.notes[title].folder.split('/').filter(Boolean);
       let acc = '';
@@ -1370,7 +1785,12 @@ class ZenApp {
     this.updateStats();
     this.renderTabs();
     this.renderFileList();
+    this.renderCalendar();
     this.renderRightSidebar();
+
+    if (this.rightSidebarTab === 'history') {
+      this.renderHistoryPanel();
+    }
 
     if (!this.isEditMode) {
       this.renderMarkdown();
@@ -1481,18 +1901,26 @@ class ZenApp {
   }
 
   async renameCurrentNote(rawNewTitle) {
-    if (this.isRenaming || !this.activeNote || !this.notes[this.activeNote]) return;
+    if (!this.activeNote) return;
+    await this.renameNoteByTitle(this.activeNote, rawNewTitle);
+  }
 
-    const oldTitle = this.activeNote;
+  async renameNoteByTitle(oldTitle, rawNewTitle) {
+    if (this.isRenaming || !oldTitle || !this.notes[oldTitle]) return;
+
     const cleanNewTitle = this.sanitizeTitle(rawNewTitle);
 
     if (!rawNewTitle.trim() || cleanNewTitle === oldTitle) {
-      if (this.noteTitleInput) this.noteTitleInput.value = oldTitle;
+      if (oldTitle === this.activeNote && this.noteTitleInput) {
+        this.noteTitleInput.value = oldTitle;
+      }
       return;
     }
 
     if (this.notes[cleanNewTitle]) {
-      if (this.noteTitleInput) this.noteTitleInput.value = oldTitle;
+      if (oldTitle === this.activeNote && this.noteTitleInput) {
+        this.noteTitleInput.value = oldTitle;
+      }
       if (this.statusTime) this.statusTime.textContent = `Note "${cleanNewTitle}" already exists`;
       return;
     }
@@ -1517,17 +1945,23 @@ class ZenApp {
         note.modified = meta.modified;
       } else {
         note.modified = Math.floor(Date.now() / 1000);
+        note.relPath = note.folder ? `${note.folder}/${finalTitle}.md` : `${finalTitle}.md`;
       }
 
-      // Move note entry in map
       delete this.notes[oldTitle];
       note.title = finalTitle;
       this.notes[finalTitle] = note;
 
-      // Update tabs, history, activeNote
+      if (this.browserSnapshots[oldTitle]) {
+        this.browserSnapshots[finalTitle] = this.browserSnapshots[oldTitle];
+        delete this.browserSnapshots[oldTitle];
+      }
+
       this.openTabs = this.openTabs.map(t => (t === oldTitle ? finalTitle : t));
       this.history = this.history.map(t => (t === oldTitle ? finalTitle : t));
-      this.activeNote = finalTitle;
+      if (this.activeNote === oldTitle) {
+        this.activeNote = finalTitle;
+      }
 
       // Auto-Link Refactoring across all notes in vault: [[Old Title]] -> [[New Title]]
       const linkPattern = new RegExp(
@@ -1546,7 +1980,7 @@ class ZenApp {
           const { outlinks, tags } = this.parseMetadata(updatedContent);
           nObj.outlinks = outlinks;
           nObj.tags = tags;
-          if (nTitle === finalTitle) {
+          if (nTitle === this.activeNote) {
             this.markdownInput.value = updatedContent;
           }
           if (this.isTauri && nObj.filePath) {
@@ -1569,12 +2003,15 @@ class ZenApp {
       this.updateStats();
       this.renderTabs();
       this.renderFileList();
+      this.renderCalendar();
       this.renderRightSidebar();
 
       if (!this.isEditMode) {
         this.renderMarkdown();
       }
-      if (!this.isTauri) {
+      if (this.isTauri) {
+        this.scheduleGitSnapshot(finalTitle);
+      } else {
         this.persistBrowserVault();
       }
       if (this.statusTime) {
@@ -1582,7 +2019,9 @@ class ZenApp {
       }
     } catch (err) {
       console.error('Failed to rename note:', err);
-      if (this.noteTitleInput) this.noteTitleInput.value = oldTitle;
+      if (oldTitle === this.activeNote && this.noteTitleInput) {
+        this.noteTitleInput.value = oldTitle;
+      }
       if (this.statusTime) this.statusTime.textContent = 'Rename failed';
     } finally {
       this.isRenaming = false;
@@ -1590,14 +2029,81 @@ class ZenApp {
   }
 
   // =========================================================================
-  // Saving
+  // Saving & Native Git Snapshots
   // =========================================================================
+
+  setGitStatus(text, state = 'synced', title = '') {
+    if (!this.statusGit) return;
+    this.statusGit.textContent = text;
+    this.statusGit.dataset.state = state;
+    if (title) this.statusGit.title = title;
+  }
+
+  recordBrowserSnapshot(noteTitle, content) {
+    if (!noteTitle) return;
+    const list = this.browserSnapshots[noteTitle] || [];
+    if (list.length > 0 && list[0].content === content) return;
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const ts = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+    const hash = Math.random().toString(16).slice(2, 10) + Date.now().toString(16).slice(-4);
+    list.unshift({
+      hash,
+      short_hash: hash.slice(0, 7),
+      date: ts,
+      message: `snapshot: ${noteTitle} (${ts})`,
+      content
+    });
+    if (list.length > 25) list.length = 25;
+    this.browserSnapshots[noteTitle] = list;
+  }
+
+  scheduleGitSnapshot(noteTitle) {
+    if (!this.isTauri || !this.vaultDir) return;
+    if (this.gitSnapshotTimer) {
+      clearTimeout(this.gitSnapshotTimer);
+    }
+    this.setGitStatus('● Pending', 'pending', 'Git snapshot queued');
+    this.gitSnapshotTimer = setTimeout(async () => {
+      this.gitSnapshotTimer = null;
+      await this.runGitSnapshot(noteTitle);
+    }, 1800);
+  }
+
+  async runGitSnapshot(noteTitle = null) {
+    if (!this.isTauri) {
+      if (this.activeNote && this.notes[this.activeNote]) {
+        this.recordBrowserSnapshot(this.activeNote, this.notes[this.activeNote].content);
+        this.persistBrowserVault();
+        this.setGitStatus('✓ Synced', 'synced', 'Browser Snapshot Saved');
+        if (this.rightSidebarTab === 'history') this.renderHistoryPanel();
+      }
+      return;
+    }
+    if (!this.vaultDir) return;
+
+    try {
+      this.setGitStatus('⟳ Syncing...', 'syncing', 'Creating Git snapshot...');
+      await this.invoke('git_snapshot', {
+        vaultDir: this.vaultDir,
+        noteTitle: noteTitle || this.activeNote || null
+      });
+      this.setGitStatus('✓ Synced', 'synced', 'All changes committed to Git');
+      if (this.rightSidebarTab === 'history') {
+        this.renderHistoryPanel();
+      }
+    } catch (err) {
+      console.warn('Git snapshot failed:', err);
+      this.setGitStatus('⚠ Git Error', 'warn', String(err));
+    }
+  }
 
   saveCurrentNote() {
     if (!this.activeNote || !this.notes[this.activeNote]) return;
     const title = this.activeNote;
     const note = this.notes[title];
     const content = this.markdownInput.value;
+
     note.content = content;
     note.modified = Math.floor(Date.now() / 1000);
 
@@ -1613,8 +2119,10 @@ class ZenApp {
     if (this.isTauri && note.filePath) {
       this.scheduleDiskSave(title, note.filePath, content);
     } else {
+      this.recordBrowserSnapshot(title, content);
       this.persistBrowserVault();
       if (this.statusTime) this.statusTime.textContent = 'Saved';
+      if (this.rightSidebarTab === 'history') this.renderHistoryPanel();
     }
   }
 
@@ -1629,6 +2137,7 @@ class ZenApp {
     const timer = setTimeout(async () => {
       this.saveTimers.delete(title);
       await this.flushNoteSave(title);
+      this.scheduleGitSnapshot(title);
     }, 250);
 
     this.saveTimers.set(title, timer);
@@ -1663,8 +2172,126 @@ class ZenApp {
   }
 
   // =========================================================================
-  // Right Sidebar: Document Outline, Outgoing Links, Backlinks, Tags
+  // Right Sidebar: Inspector & Git History Tab
   // =========================================================================
+
+  switchRightSidebarTab(tab) {
+    this.rightSidebarTab = tab === 'history' ? 'history' : 'inspector';
+    const isHist = this.rightSidebarTab === 'history';
+
+    this.rsTabInspector?.classList.toggle('active', !isHist);
+    this.rsTabHistory?.classList.toggle('active', isHist);
+    this.rsPanelInspector?.classList.toggle('hidden', isHist);
+    this.rsPanelHistory?.classList.toggle('hidden', !isHist);
+
+    if (isHist) {
+      this.renderHistoryPanel();
+    }
+  }
+
+  async renderHistoryPanel() {
+    if (!this.historyListEl) return;
+
+    if (!this.activeNote || !this.notes[this.activeNote]) {
+      this.historyListEl.innerHTML = '<li class="empty-state">Open a note to view snapshots</li>';
+      return;
+    }
+
+    const note = this.notes[this.activeNote];
+    let commits = [];
+
+    if (this.isTauri && note.filePath) {
+      this.historyListEl.innerHTML = '<li class="empty-state">Loading history...</li>';
+      try {
+        commits = await this.invoke('get_note_history', { filePath: note.filePath });
+      } catch (err) {
+        console.error('Failed to load git history:', err);
+        this.historyListEl.innerHTML = '<li class="empty-state">Could not read Git history</li>';
+        return;
+      }
+    } else {
+      commits = this.browserSnapshots[this.activeNote] || [];
+    }
+
+    this.historyListEl.innerHTML = '';
+    if (!commits || commits.length === 0) {
+      this.historyListEl.innerHTML = '<li class="empty-state">No snapshots for this note yet</li>';
+      return;
+    }
+
+    for (const commit of commits) {
+      const li = document.createElement('li');
+      li.className = 'history-item';
+
+      const msgEl = document.createElement('div');
+      msgEl.className = 'history-msg';
+      msgEl.textContent = commit.message;
+
+      const metaEl = document.createElement('div');
+      metaEl.className = 'history-meta';
+      const dateStr = (commit.date || '').slice(0, 19);
+      metaEl.textContent = `${commit.short_hash} · ${dateStr}`;
+
+      const restoreBtn = document.createElement('button');
+      restoreBtn.className = 'history-restore-btn';
+      restoreBtn.textContent = 'Restore this version';
+      restoreBtn.addEventListener('click', () => {
+        this.restoreNoteVersion(this.activeNote, commit);
+      });
+
+      li.append(msgEl, metaEl, restoreBtn);
+      this.historyListEl.appendChild(li);
+    }
+  }
+
+  async restoreNoteVersion(title, commit) {
+    const note = this.notes[title];
+    if (!note) return;
+
+    if (this.isTauri && note.filePath) {
+      try {
+        await this.flushNoteSave(title);
+        await this.invoke('restore_note_version', {
+          filePath: note.filePath,
+          commitHash: commit.hash
+        });
+        const restoredContent = await this.invoke('read_note', { filePath: note.filePath });
+        note.content = restoredContent;
+        const { outlinks, tags } = this.parseMetadata(restoredContent);
+        note.outlinks = outlinks;
+        note.tags = tags;
+        this.markdownInput.value = restoredContent;
+        this.updateGraphLinks();
+        this.updateStats();
+        this.renderRightSidebar();
+        this.renderHistoryPanel();
+        if (!this.isEditMode) this.renderMarkdown();
+        if (this.statusTime) this.statusTime.textContent = `Restored ${commit.short_hash}`;
+        this.setGitStatus('✓ Synced', 'synced', 'Version restored and committed');
+      } catch (err) {
+        console.error('Failed to restore version:', err);
+        if (this.statusTime) this.statusTime.textContent = 'Restore failed';
+      }
+      return;
+    }
+
+    // Browser fallback restore
+    if (typeof commit.content === 'string') {
+      note.content = commit.content;
+      const { outlinks, tags } = this.parseMetadata(commit.content);
+      note.outlinks = outlinks;
+      note.tags = tags;
+      this.markdownInput.value = commit.content;
+      this.recordBrowserSnapshot(title, commit.content);
+      this.persistBrowserVault();
+      this.updateGraphLinks();
+      this.updateStats();
+      this.renderRightSidebar();
+      this.renderHistoryPanel();
+      if (!this.isEditMode) this.renderMarkdown();
+      if (this.statusTime) this.statusTime.textContent = `Restored ${commit.short_hash}`;
+    }
+  }
 
   renderRightSidebar() {
     if (!this.activeNote || !this.notes[this.activeNote]) {
@@ -1679,7 +2306,6 @@ class ZenApp {
 
     const note = this.notes[this.activeNote];
 
-    // Document Outline (TOC)
     if (this.outlineListEl) {
       const headings = this.parseHeadings(note.content);
       this.outlineListEl.innerHTML = '';
@@ -1697,7 +2323,6 @@ class ZenApp {
       }
     }
 
-    // Outgoing
     this.outgoingListEl.innerHTML = '';
     if (note.outlinks.length === 0) {
       this.outgoingListEl.innerHTML = '<li class="empty-state">No links in note</li>';
@@ -1717,7 +2342,6 @@ class ZenApp {
       }
     }
 
-    // Backlinks
     this.backlinksListEl.innerHTML = '';
     if (note.backlinks.length === 0) {
       this.backlinksListEl.innerHTML = '<li class="empty-state">No backlinks yet</li>';
@@ -1737,7 +2361,6 @@ class ZenApp {
       }
     }
 
-    // Tags
     this.noteTagsListEl.innerHTML = '';
     if (note.tags.length === 0) {
       this.noteTagsListEl.innerHTML = '<span class="empty-state">No tags</span>';
@@ -1768,49 +2391,233 @@ class ZenApp {
   }
 
   // =========================================================================
-  // Markdown View Mode Renderer
+  // Markdown View Mode Renderer (Tables, Progress Callouts, Tasks, Wikilinks)
   // =========================================================================
 
-  renderMarkdown() {
-    const raw = this.markdownInput.value;
-    let html = raw;
+  _renderInlineHtml(text) {
+    if (!text) return '';
+    let out = this.escapeHtml(text);
 
-    // Headings with sequential index for Outline TOC scrolling
-    let headingIdx = 0;
-    html = html.replace(/^(#{1,3}) (.*$)/gim, (match, hashes, text) => {
-      const level = hashes.length;
-      const idx = headingIdx++;
-      return `<h${level} data-heading-index="${idx}">${text}</h${level}>`;
+    // Inline code (protect from further formatting)
+    const codeSlots = [];
+    out = out.replace(/`([^`]+)`/g, (_, code) => {
+      const idx = codeSlots.length;
+      codeSlots.push(`<code>${code}</code>`);
+      return `\u0000CODE${idx}\u0000`;
     });
 
-    // Bold & italic
-    html = html.replace(/\*\*(.*?)\*\*/gim, '<strong>$1</strong>');
-    html = html.replace(/\*(.*?)\*/gim, '<em>$1</em>');
-
-    // Code blocks & inline code
-    html = html.replace(/```([\s\S]*?)```/gim, '<pre><code>$1</code></pre>');
-    html = html.replace(/`([^`]+)`/gim, '<code>$1</code>');
-
-    // Checkboxes (interactive in View Mode)
-    let taskIndex = 0;
-    html = html.replace(/^([ \t]*)- \[([ xX])\] (.*$)/gim, (match, indent, state, text) => {
-      const isChecked = state.toLowerCase() === 'x';
-      const idx = taskIndex++;
-      return `<p class="task-item"><input type="checkbox" class="task-checkbox" data-task-index="${idx}"${isChecked ? ' checked' : ''}> <span class="task-text${isChecked ? ' checked' : ''}">${text}</span></p>`;
-    });
-
-    // Wikilinks [[target]]
-    html = html.replace(/\[\[(.*?)\]\]/gim, (match, p1) => {
+    // Wikilinks [[target]] or [[target|alias]]
+    out = out.replace(/\[\[(.*?)\]\]/g, (_, p1) => {
       const parts = p1.split('|');
       const target = parts[0].trim();
       const label = parts[1] ? parts[1].trim() : target;
-      return `<span class="wikilink" data-target="${this.escapeAttr(target)}">[[${this.escapeHtml(label)}]]</span>`;
+      return `<span class="wikilink" data-target="${this.escapeAttr(target)}">[[${label}]]</span>`;
     });
 
-    // Paragraphs
-    html = html.replace(/\n\n/g, '</p><p>');
+    // Bold + Italic, Bold, Italic, Strikethrough
+    out = out.replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>');
+    out = out.replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>');
+    out = out.replace(/~~(.+?)~~/g, '<del>$1</del>');
+    out = out.replace(/\*([^*]+?)\*/g, '<em>$1</em>');
 
-    this.markdownOutput.innerHTML = `<p>${html}</p>`;
+    // Tags
+    out = out.replace(/(^|\s)(#[a-zA-Z0-9_\-]+)/g, '$1<span class="md-tag">$2</span>');
+
+    // Restore inline code
+    out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)]);
+    return out;
+  }
+
+  _splitTableRow(line) {
+    let trimmed = line.trim();
+    if (trimmed.startsWith('|')) trimmed = trimmed.slice(1);
+    if (trimmed.endsWith('|')) trimmed = trimmed.slice(0, -1);
+    return trimmed.split('|').map(cell => cell.trim());
+  }
+
+  _isTableSeparator(line) {
+    const trimmed = line.trim();
+    return /^\|?[\s:|-]+\|?$/.test(trimmed) && trimmed.includes('|') && trimmed.includes('-');
+  }
+
+  renderMarkdown() {
+    const raw = (this.markdownInput.value || '').replace(/\r\n/g, '\n');
+    const lines = raw.split('\n');
+    const blocks = [];
+    let headingIdx = 0;
+    let taskIndex = 0;
+
+    let i = 0;
+    while (i < lines.length) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      // 1. Fenced code block
+      if (trimmed.startsWith('```')) {
+        const codeLines = [];
+        i++;
+        while (i < lines.length && !lines[i].trim().startsWith('```')) {
+          codeLines.push(this.escapeHtml(lines[i]));
+          i++;
+        }
+        i++; // skip closing ```
+        blocks.push(`<pre><code>${codeLines.join('\n')}</code></pre>`);
+        continue;
+      }
+
+      // 2. Dynamic Progress Callout: > [!progress] ... > [!end]
+      if (/^>\s*\[!progress\]/i.test(trimmed)) {
+        i++;
+        const innerHtml = [];
+        let totalTasks = 0;
+        let doneTasks = 0;
+
+        while (i < lines.length && !/^>\s*\[!end\]/i.test(lines[i].trim())) {
+          const innerLine = lines[i];
+          const taskMatch = innerLine.match(/^([ \t]*)- \[([ xX])\] (.*)$/);
+          if (taskMatch) {
+            const isChecked = taskMatch[2].toLowerCase() === 'x';
+            const idx = taskIndex++;
+            totalTasks++;
+            if (isChecked) doneTasks++;
+            innerHtml.push(
+              `<div class="task-item callout-task-item"><input type="checkbox" class="task-checkbox" data-task-index="${idx}"${isChecked ? ' checked' : ''}> <span class="task-text${isChecked ? ' checked' : ''}">${this._renderInlineHtml(taskMatch[3])}</span></div>`
+            );
+          } else if (innerLine.trim()) {
+            innerHtml.push(`<p>${this._renderInlineHtml(innerLine.replace(/^>\s?/, ''))}</p>`);
+          }
+          i++;
+        }
+        if (i < lines.length && /^>\s*\[!end\]/i.test(lines[i].trim())) {
+          i++;
+        }
+
+        const pct = totalTasks > 0 ? Math.round((doneTasks / totalTasks) * 100) : 0;
+        const completeCls = pct === 100 && totalTasks > 0 ? ' is-complete' : '';
+        blocks.push(
+          `<div class="callout-progress-card${completeCls}">` +
+            `<div class="callout-progress-header">` +
+              `<span class="callout-progress-title">Progress</span>` +
+              `<span class="callout-progress-stats">${pct}% Complete (${doneTasks}/${totalTasks})</span>` +
+            `</div>` +
+            `<div class="callout-progress-track">` +
+              `<div class="callout-progress-fill" style="width: ${pct}%"></div>` +
+            `</div>` +
+            `<div class="callout-progress-body">${innerHtml.join('')}</div>` +
+          `</div>`
+        );
+        continue;
+      }
+
+      // 3. Markdown Pipe Table
+      if (
+        trimmed.includes('|') &&
+        i + 1 < lines.length &&
+        this._isTableSeparator(lines[i + 1])
+      ) {
+        const headers = this._splitTableRow(line);
+        const alignments = this._splitTableRow(lines[i + 1]).map(cell => {
+          const c = cell.trim();
+          if (c.startsWith(':') && c.endsWith(':')) return 'center';
+          if (c.endsWith(':')) return 'right';
+          return 'left';
+        });
+        i += 2;
+
+        const bodyRows = [];
+        while (i < lines.length && lines[i].trim().includes('|') && lines[i].trim() !== '') {
+          bodyRows.push(this._splitTableRow(lines[i]));
+          i++;
+        }
+
+        const thHtml = headers
+          .map((h, col) => `<th style="text-align:${alignments[col] || 'left'}">${this._renderInlineHtml(h)}</th>`)
+          .join('');
+
+        const tbodyHtml = bodyRows
+          .map(row => {
+            const tds = headers
+              .map((_, col) => {
+                const cell = row[col] ?? '';
+                return `<td style="text-align:${alignments[col] || 'left'}">${this._renderInlineHtml(cell)}</td>`;
+              })
+              .join('');
+            return `<tr>${tds}</tr>`;
+          })
+          .join('');
+
+        blocks.push(
+          `<div class="md-table-wrap"><table class="md-table"><thead><tr>${thHtml}</tr></thead><tbody>${tbodyHtml}</tbody></table></div>`
+        );
+        continue;
+      }
+
+      // 4. Headings (#..###)
+      const hMatch = line.match(/^(#{1,3})\s+(.*)$/);
+      if (hMatch) {
+        const level = hMatch[1].length;
+        const idx = headingIdx++;
+        blocks.push(`<h${level} data-heading-index="${idx}">${this._renderInlineHtml(hMatch[2])}</h${level}>`);
+        i++;
+        continue;
+      }
+
+      // 5. Horizontal Rule
+      if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(line)) {
+        blocks.push('<hr class="md-hr">');
+        i++;
+        continue;
+      }
+
+      // 6. Task item
+      const taskMatch = line.match(/^([ \t]*)- \[([ xX])\] (.*)$/);
+      if (taskMatch) {
+        const isChecked = taskMatch[2].toLowerCase() === 'x';
+        const idx = taskIndex++;
+        blocks.push(
+          `<p class="task-item"><input type="checkbox" class="task-checkbox" data-task-index="${idx}"${isChecked ? ' checked' : ''}> <span class="task-text${isChecked ? ' checked' : ''}">${this._renderInlineHtml(taskMatch[3])}</span></p>`
+        );
+        i++;
+        continue;
+      }
+
+      // 7. Unordered list item
+      const listMatch = line.match(/^[ \t]*[-*+]\s+(.*)$/);
+      if (listMatch) {
+        const listItems = [];
+        while (i < lines.length) {
+          const lm = lines[i].match(/^[ \t]*[-*+]\s+(.*)$/);
+          if (!lm || /^([ \t]*)- \[([ xX])\] /.test(lines[i])) break;
+          listItems.push(`<li>${this._renderInlineHtml(lm[1])}</li>`);
+          i++;
+        }
+        blocks.push(`<ul class="md-list">${listItems.join('')}</ul>`);
+        continue;
+      }
+
+      // 8. Blockquote
+      if (/^>\s?/.test(trimmed)) {
+        const quoteLines = [];
+        while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+          quoteLines.push(this._renderInlineHtml(lines[i].trim().replace(/^>\s?/, '')));
+          i++;
+        }
+        blocks.push(`<blockquote class="md-blockquote">${quoteLines.join('<br>')}</blockquote>`);
+        continue;
+      }
+
+      // 9. Blank line
+      if (trimmed === '') {
+        i++;
+        continue;
+      }
+
+      // 10. Paragraph
+      blocks.push(`<p>${this._renderInlineHtml(line)}</p>`);
+      i++;
+    }
+
+    this.markdownOutput.innerHTML = blocks.join('\n');
 
     // Attach click & middle-click events to rendered wikilinks
     this.markdownOutput.querySelectorAll('.wikilink').forEach(el => {
@@ -1827,18 +2634,18 @@ class ZenApp {
       });
     });
 
-    // Attach change events to rendered task checkboxes
+    // Attach change events to rendered task checkboxes (with instant progress bar animation)
     this.markdownOutput.querySelectorAll('.task-checkbox').forEach(checkbox => {
       checkbox.addEventListener('change', e => {
         const idx = parseInt(e.target.getAttribute('data-task-index'), 10);
         if (!Number.isNaN(idx)) {
-          this.toggleTaskCheckbox(idx);
+          this.toggleTaskCheckbox(idx, e.target);
         }
       });
     });
   }
 
-  toggleTaskCheckbox(targetIndex) {
+  toggleTaskCheckbox(targetIndex, checkboxEl = null) {
     if (!this.activeNote || !this.notes[this.activeNote]) return;
     const raw = this.notes[this.activeNote].content;
     let currentIndex = 0;
@@ -1854,6 +2661,30 @@ class ZenApp {
       this.notes[this.activeNote].content = updated;
       this.markdownInput.value = updated;
       this.saveCurrentNote();
+
+      // Update UI in-place for smooth animated progress bar without full DOM flicker
+      if (checkboxEl) {
+        const textSpan = checkboxEl.parentElement?.querySelector('.task-text');
+        if (textSpan) {
+          textSpan.classList.toggle('checked', checkboxEl.checked);
+        }
+        const card = checkboxEl.closest('.callout-progress-card');
+        if (card) {
+          const allBoxes = card.querySelectorAll('.task-checkbox');
+          const total = allBoxes.length;
+          let done = 0;
+          allBoxes.forEach(b => {
+            if (b.checked) done++;
+          });
+          const pct = total > 0 ? Math.round((done / total) * 100) : 0;
+          const statsEl = card.querySelector('.callout-progress-stats');
+          const fillEl = card.querySelector('.callout-progress-fill');
+          if (statsEl) statsEl.textContent = `${pct}% Complete (${done}/${total})`;
+          if (fillEl) fillEl.style.width = `${pct}%`;
+          card.classList.toggle('is-complete', pct === 100 && total > 0);
+          return;
+        }
+      }
       this.renderMarkdown();
     }
   }
@@ -1889,6 +2720,9 @@ class ZenApp {
       this.graph.onSelectNode = (title, opts) => {
         this.openNote(title, opts);
       };
+    }
+    if (this.graphSearchInput) {
+      this.graph.setSearchQuery(this.graphSearchInput.value);
     }
     this.graph.setData(this.notes);
     this.graph.resize();
@@ -2007,6 +2841,48 @@ class ZenApp {
     this.navBackBtn?.addEventListener('click', () => this.navigateBack());
     this.navForwardBtn?.addEventListener('click', () => this.navigateForward());
 
+    // Daily Calendar Widget
+    document.getElementById('calendar-collapse-toggle')?.addEventListener('click', () => {
+      this.calendarCollapsed = !this.calendarCollapsed;
+      this.calendarBodyEl?.classList.toggle('collapsed', this.calendarCollapsed);
+      if (this.calendarChevronEl) {
+        this.calendarChevronEl.textContent = this.calendarCollapsed ? '▸' : '▾';
+      }
+      localStorage.setItem('zen_notes_cal_collapsed', this.calendarCollapsed ? '1' : '0');
+    });
+
+    document.getElementById('cal-prev-btn')?.addEventListener('click', () => {
+      this.calendarMonth--;
+      if (this.calendarMonth < 0) {
+        this.calendarMonth = 11;
+        this.calendarYear--;
+      }
+      this.renderCalendar();
+    });
+
+    document.getElementById('cal-next-btn')?.addEventListener('click', () => {
+      this.calendarMonth++;
+      if (this.calendarMonth > 11) {
+        this.calendarMonth = 0;
+        this.calendarYear++;
+      }
+      this.renderCalendar();
+    });
+
+    // Right Sidebar Tabs & Snapshot Button
+    this.rsTabInspector?.addEventListener('click', () => this.switchRightSidebarTab('inspector'));
+    this.rsTabHistory?.addEventListener('click', () => this.switchRightSidebarTab('history'));
+    document.getElementById('git-snapshot-now-btn')?.addEventListener('click', () => {
+      this.runGitSnapshot(this.activeNote);
+    });
+
+    // Editor Right-Click Context Menu
+    this.editorContainer?.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.showContextMenu(e.clientX, e.clientY, { type: 'editor' });
+    });
+
     // Tree Toolbar
     document.getElementById('new-folder-btn')?.addEventListener('click', () => {
       this.createSubfolder('');
@@ -2046,9 +2922,7 @@ class ZenApp {
     // Daily Note Button
     document.getElementById('daily-note-btn').addEventListener('click', async () => {
       const today = this.getTodayDateString();
-      const dailyTitle = `Daily ${today}`;
-      const template = `# Daily Note — ${today}\n\n## Tasks\n- [ ] \n\n## Notes\n\n#daily`;
-      await this.openNote(dailyTitle, { initialContent: template, folder: 'Daily' });
+      await this.openDailyNoteForDate(today);
     });
 
     // New Note (Zero Fatigue Auto-Name)
@@ -2058,12 +2932,15 @@ class ZenApp {
       this.markdownInput.focus();
     });
 
-    // Graph Button
+    // Graph Button & Search Filter
     document.getElementById('graph-view-btn').addEventListener('click', () => {
       this.openGraphView();
     });
     document.getElementById('close-graph-btn').addEventListener('click', () => {
       this.hideGraph();
+    });
+    this.graphSearchInput?.addEventListener('input', e => {
+      this.graph?.setSearchQuery(e.target.value);
     });
 
     // Mode Toggle
@@ -2147,7 +3024,6 @@ class ZenApp {
 
     // Global Keyboard Shortcuts
     window.addEventListener('keydown', e => {
-      // Ctrl+O or Ctrl+K -> Quick Switcher
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'o' || e.key.toLowerCase() === 'k')) {
         e.preventDefault();
         if (this.searchModal.classList.contains('hidden')) {
@@ -2158,14 +3034,12 @@ class ZenApp {
         return;
       }
 
-      // Ctrl+E -> Toggle View/Edit
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'e') {
         e.preventDefault();
         this.toggleViewMode();
         return;
       }
 
-      // Ctrl+\ -> Toggle Left / Right Sidebar
       if ((e.ctrlKey || e.metaKey) && e.key === '\\') {
         e.preventDefault();
         if (e.shiftKey) {
@@ -2176,21 +3050,18 @@ class ZenApp {
         return;
       }
 
-      // Alt+Left or Ctrl+[ -> Back
       if ((e.altKey && e.key === 'ArrowLeft') || ((e.ctrlKey || e.metaKey) && e.key === '[')) {
         e.preventDefault();
         this.navigateBack();
         return;
       }
 
-      // Alt+Right or Ctrl+] -> Forward
       if ((e.altKey && e.key === 'ArrowRight') || ((e.ctrlKey || e.metaKey) && e.key === ']')) {
         e.preventDefault();
         this.navigateForward();
         return;
       }
 
-      // Escape -> close modal / context menu
       if (e.key === 'Escape') {
         if (!this.searchModal.classList.contains('hidden')) {
           this.closeSearchModal();
