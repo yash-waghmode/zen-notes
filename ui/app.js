@@ -11,7 +11,13 @@ class ZenApp {
     this.activeNote = null;
     this.history = [];
     this.historyIndex = -1;
-    this.isEditMode = true;
+    try {
+      this.noteModes = JSON.parse(localStorage.getItem('zen_notes_modes') || '{}') || {};
+    } catch {
+      this.noteModes = {};
+    }
+    this.imageAssetCache = new Map();
+    this.browserAssets = {};
     this.graph = null;
 
     this.isTauri = this.detectTauri();
@@ -41,6 +47,26 @@ class ZenApp {
     this.initResizers();
     this.initEvents();
     this.initStorage();
+  }
+
+  get isEditMode() {
+    if (!this.activeNote) return true;
+    return this.getNoteMode(this.activeNote) !== 'view';
+  }
+
+  getNoteMode(noteKey) {
+    if (!noteKey) return 'edit';
+    return this.noteModes[noteKey] === 'view' ? 'view' : 'edit';
+  }
+
+  setNoteMode(noteKey, mode) {
+    if (!noteKey) return;
+    this.noteModes[noteKey] = mode === 'view' ? 'view' : 'edit';
+    try {
+      localStorage.setItem('zen_notes_modes', JSON.stringify(this.noteModes));
+    } catch (err) {
+      console.warn('Could not persist noteModes:', err);
+    }
   }
 
   detectTauri() {
@@ -121,7 +147,8 @@ class ZenApp {
     this.markdownInput = new LivePreviewEditor(this.editorContainer, {
       onInput: () => this.saveCurrentNote(),
       onOpenWikilink: (target, opts) => this.openNote(target, opts),
-      getNoteTitles: () => Object.keys(this.notes)
+      getNoteTitles: () => this.getWikilinkSuggestions(),
+      onPasteImage: (file, dataUrl) => this.handlePasteImage(file, dataUrl)
     });
     this.markdownOutput = document.getElementById('markdown-output');
     this.editorView = document.getElementById('editor-view');
@@ -320,24 +347,41 @@ class ZenApp {
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed.notes !== 'object') return false;
 
-      this.notes = parsed.notes;
-      this.folders = new Set(Array.isArray(parsed.folders) ? parsed.folders : []);
-      this.browserSnapshots =
-        parsed.snapshots && typeof parsed.snapshots === 'object' ? parsed.snapshots : {};
-
-      for (const note of Object.values(this.notes)) {
+      const rawNotes = parsed.notes;
+      const migratedNotes = {};
+      const keyMigration = {};
+      for (const [k, note] of Object.entries(rawNotes)) {
+        if (!note || typeof note !== 'object') continue;
         if (note.folder) {
           this.addFolderAncestors(note.folder);
         } else {
           note.folder = '';
         }
+        if (!note.title) note.title = k.replace(/\.md$/i, '').split('/').pop() || 'Untitled';
+        const relPath = note.relPath || (note.folder ? `${note.folder}/${note.title}.md` : `${note.title}.md`);
+        note.relPath = relPath;
         if (!note.modified) {
           note.modified = Math.floor(Date.now() / 1000);
         }
+        migratedNotes[relPath] = note;
+        keyMigration[k] = relPath;
+      }
+
+      this.notes = migratedNotes;
+      this.folders = new Set(Array.isArray(parsed.folders) ? parsed.folders : []);
+      this.browserAssets =
+        parsed.assets && typeof parsed.assets === 'object' ? parsed.assets : {};
+
+      const rawSnaps =
+        parsed.snapshots && typeof parsed.snapshots === 'object' ? parsed.snapshots : {};
+      this.browserSnapshots = {};
+      for (const [k, list] of Object.entries(rawSnaps)) {
+        const mappedKey = keyMigration[k] || k;
+        this.browserSnapshots[mappedKey] = list;
       }
 
       this.openTabs = Array.isArray(parsed.openTabs)
-        ? parsed.openTabs.filter(t => Boolean(this.notes[t]))
+        ? parsed.openTabs.map(t => keyMigration[t] || t).filter(t => Boolean(this.notes[t]))
         : Object.keys(this.notes).slice(0, 1);
 
       if (this.openTabs.length === 0 && Object.keys(this.notes).length > 0) {
@@ -359,7 +403,8 @@ class ZenApp {
           notes: this.notes,
           folders: Array.from(this.folders),
           openTabs: this.openTabs,
-          snapshots: this.browserSnapshots
+          snapshots: this.browserSnapshots,
+          assets: this.browserAssets
         })
       );
     } catch (err) {
@@ -432,10 +477,11 @@ class ZenApp {
         try {
           const content = await this.invoke('read_note', { filePath: meta.file_path });
           const { outlinks, tags } = this.parseMetadata(content);
-          loadedNotes[meta.title] = {
+          const relPath = meta.rel_path || (meta.folder ? `${meta.folder}/${meta.title}.md` : `${meta.title}.md`);
+          loadedNotes[relPath] = {
             title: meta.title,
             filePath: meta.file_path,
-            relPath: meta.rel_path || `${meta.title}.md`,
+            relPath,
             folder: meta.folder || '',
             modified: meta.modified || 0,
             content,
@@ -513,7 +559,8 @@ class ZenApp {
         this.invoke('list_vault_notes', { vaultDir: this.vaultDir }),
         this.invoke('list_vault_folders', { vaultDir: this.vaultDir })
       ]);
-      const diskByTitle = new Map(metadataList.map(meta => [meta.title, meta]));
+      const getMetaKey = meta => meta.rel_path || (meta.folder ? `${meta.folder}/${meta.title}.md` : `${meta.title}.md`);
+      const diskByKey = new Map(metadataList.map(meta => [getMetaKey(meta), meta]));
       let changed = false;
       let activeNoteModifiedExternally = false;
 
@@ -523,17 +570,18 @@ class ZenApp {
         changed = true;
       }
 
-      for (const existingTitle of Object.keys(this.notes)) {
-        if (!diskByTitle.has(existingTitle) && !this.pendingSaves.has(existingTitle)) {
-          delete this.notes[existingTitle];
+      for (const existingKey of Object.keys(this.notes)) {
+        if (!diskByKey.has(existingKey) && !this.pendingSaves.has(existingKey)) {
+          delete this.notes[existingKey];
           changed = true;
         }
       }
 
       await Promise.all(
         metadataList.map(async meta => {
-          const existing = this.notes[meta.title];
-          if (this.pendingSaves.has(meta.title)) {
+          const noteKey = getMetaKey(meta);
+          const existing = this.notes[noteKey];
+          if (this.pendingSaves.has(noteKey)) {
             return;
           }
 
@@ -552,10 +600,10 @@ class ZenApp {
                 existing.folder !== (meta.folder || '')
               ) {
                 const { outlinks, tags } = this.parseMetadata(content);
-                this.notes[meta.title] = {
+                this.notes[noteKey] = {
                   title: meta.title,
                   filePath: meta.file_path,
-                  relPath: meta.rel_path || `${meta.title}.md`,
+                  relPath: noteKey,
                   folder: meta.folder || '',
                   modified: meta.modified || 0,
                   content,
@@ -564,7 +612,7 @@ class ZenApp {
                   tags
                 };
                 changed = true;
-                if (this.activeNote === meta.title) {
+                if (this.activeNote === noteKey) {
                   activeNoteModifiedExternally = true;
                 }
               } else {
@@ -652,49 +700,49 @@ class ZenApp {
     const now = Math.floor(Date.now() / 1000);
     this.folders = new Set(['Projects', 'Projects/Core', 'Daily']);
     this.notes = {
-      'Welcome to Zen Notes': {
+      'Welcome to Zen Notes.md': {
         title: 'Welcome to Zen Notes',
         folder: '',
         relPath: 'Welcome to Zen Notes.md',
         modified: now,
-        content: `# Welcome to Zen Notes\n\nA lightning-fast, high-contrast note-taking app crafted for Arch Linux.\n\n## Core Features in v0.3\n- **Instant Wikilinks**: Type \`[[\` to autocomplete, or jump to [[Architecture Overview]] or [[Daily ${today}]].\n- **Dynamic Progress Callout**: Track tasks live in View Mode.\n\n> [!progress]\n- [x] Fix zero-lag editor typing\n- [ ] Explore Daily Note Calendar\n- [ ] Check Git History snapshots\n> [!end]\n\n## Comparison Table\n| Feature | v0.2 | v0.3 |\n| --- | --- | --- |\n| Editor Input | Re-render | Zero-lag native |\n| Git Snapshots | None | Auto-commit |\n| Tables & Callouts | Plain | Styled & Interactive |\n\n#zen #productivity #archlinux\n`,
+        content: `# Welcome to Zen Notes\n\nA lightning-fast, high-contrast note-taking app crafted for low-spec hardware.\n\n## Core Features in v0.4\n- **Instant Wikilinks**: Type \`[[\` to autocomplete, or jump to [[Architecture Overview]] or [[Daily ${today}]].\n- **Slash Commands**: Type \`/\` at the start of a line for rapid block insertion.\n- **Dynamic Progress Callout**: Track tasks live in View Mode.\n\n> [!progress]\n- [x] Fix multi-line text selection in Edit Mode\n- [ ] Explore Slash Commands & Drag-and-Drop\n- [ ] Preview Git Diffs before restoring\n> [!end]\n\n## Comparison Table\n| Feature | v0.3 | v0.4 |\n| --- | --- | --- |\n| Note Keying | By title | Unique relPath |\n| Git History | Restore only | Diff Preview + Restore |\n| Editor | Wikilinks | Slash Commands + Image Paste |\n\n#zen #productivity #archlinux\n`,
         outlinks: ['Architecture Overview', `Daily ${today}`],
         backlinks: [],
         tags: ['#zen', '#productivity', '#archlinux']
       },
-      'Architecture Overview': {
+      'Projects/Core/Architecture Overview.md': {
         title: 'Architecture Overview',
         folder: 'Projects/Core',
         relPath: 'Projects/Core/Architecture Overview.md',
         modified: now - 120,
         content: `# Architecture Overview\n\nUnlike Obsidian which bundles a 24MB ASAR with Chromium and WebGL overhead, Zen Notes is built for maximum responsiveness on dual-core hardware.\n\n## Links\n- [[Welcome to Zen Notes]]\n- [[Hardware Optimization]]\n\n#architecture #performance`,
         outlinks: ['Welcome to Zen Notes', 'Hardware Optimization'],
-        backlinks: ['Welcome to Zen Notes'],
+        backlinks: [],
         tags: ['#architecture', '#performance']
       },
-      'Hardware Optimization': {
+      'Projects/Hardware Optimization.md': {
         title: 'Hardware Optimization',
         folder: 'Projects',
         relPath: 'Projects/Hardware Optimization.md',
         modified: now - 240,
         content: `# Hardware Optimization\n\nTuned for **1366x768** WLED TN panel:\n- Pitch black background (\`#000000\`) prevents backlight glow bleed.\n- Warm parchment light mode (\`#f4efe6\`) for glare-free daytime reading.\n- Zero unnecessary background polling or CPU churn.\n\nBack to [[Architecture Overview]]\n\n#hardware #display`,
         outlinks: ['Architecture Overview'],
-        backlinks: ['Architecture Overview'],
+        backlinks: [],
         tags: ['#hardware', '#display']
       },
-      [`Daily ${today}`]: {
+      [`Daily/Daily ${today}.md`]: {
         title: `Daily ${today}`,
         folder: 'Daily',
         relPath: `Daily/Daily ${today}.md`,
         modified: now - 60,
-        content: `# Daily Note — ${today}\n\n## Tasks for today\n- [ ] Explore Zen Notes v0.3\n- [ ] Link notes together with [[Welcome to Zen Notes]]\n\n## Quick Log\n- Organized notes into nested folders\n\n#daily`,
+        content: `# Daily Note — ${today}\n\n## Tasks for today\n- [ ] Explore Zen Notes v0.4\n- [ ] Link notes together with [[Welcome to Zen Notes]]\n\n## Quick Log\n- Organized notes into nested folders\n\n#daily`,
         outlinks: ['Welcome to Zen Notes'],
-        backlinks: ['Welcome to Zen Notes'],
+        backlinks: [],
         tags: ['#daily']
       }
     };
 
-    this.openTabs = ['Welcome to Zen Notes'];
+    this.openTabs = ['Welcome to Zen Notes.md'];
     this.updateGraphLinks();
   }
 
@@ -737,14 +785,17 @@ class ZenApp {
     for (let day = 1; day <= daysInMonth; day++) {
       const dateStr = `${this.calendarYear}-${String(this.calendarMonth + 1).padStart(2, '0')}-${String(day).padStart(2, '0')}`;
       const dailyTitle = `Daily ${dateStr}`;
-      const hasNote = Boolean(this.notes[dailyTitle]);
+      const dailyKey = this.notes[`Daily/${dailyTitle}.md`]
+        ? `Daily/${dailyTitle}.md`
+        : this.resolveNoteKey(dailyTitle);
+      const hasNote = Boolean(dailyKey);
       const isToday = dateStr === todayStr;
 
       const btn = document.createElement('button');
       btn.className = 'cal-cell cal-day';
       if (isToday) btn.classList.add('is-today');
       if (hasNote) btn.classList.add('has-note');
-      if (this.activeNote === dailyTitle) btn.classList.add('is-active');
+      if (dailyKey && this.activeNote === dailyKey) btn.classList.add('is-active');
 
       btn.textContent = String(day);
       btn.title = hasNote ? `Open ${dailyTitle}` : `Create ${dailyTitle}`;
@@ -819,16 +870,69 @@ class ZenApp {
     return headings;
   }
 
-  updateGraphLinks() {
-    for (const title of Object.keys(this.notes)) {
-      this.notes[title].backlinks = [];
+  makeRelPath(title, folder = '') {
+    const cleanFolder = (folder || '').replace(/^\/+|\/+$/g, '');
+    return cleanFolder ? `${cleanFolder}/${title}.md` : `${title}.md`;
+  }
+
+  resolveNoteKey(target) {
+    if (!target) return null;
+    const raw = String(target).trim();
+    if (!raw) return null;
+    if (this.notes[raw]) return raw;
+    if (this.notes[`${raw}.md`]) return `${raw}.md`;
+
+    const lowerNoExt = raw.replace(/\.md$/i, '').toLowerCase();
+    for (const key of Object.keys(this.notes)) {
+      if (key.replace(/\.md$/i, '').toLowerCase() === lowerNoExt) {
+        return key;
+      }
     }
 
-    for (const [title, note] of Object.entries(this.notes)) {
+    // Match by title (prefer active note's folder, then root, then first match)
+    const activeFolder = this.activeNote && this.notes[this.activeNote] ? this.notes[this.activeNote].folder : '';
+    const exactMatches = [];
+    const ciMatches = [];
+    for (const [key, note] of Object.entries(this.notes)) {
+      if (note.title === raw) exactMatches.push(key);
+      else if (note.title.toLowerCase() === raw.toLowerCase()) ciMatches.push(key);
+    }
+    const candidates = exactMatches.length > 0 ? exactMatches : ciMatches;
+    if (candidates.length === 0) return null;
+    if (candidates.length === 1) return candidates[0];
+
+    const sameFolder = candidates.find(k => this.notes[k].folder === activeFolder);
+    if (sameFolder) return sameFolder;
+    const rootMatch = candidates.find(k => !this.notes[k].folder);
+    return rootMatch || candidates[0];
+  }
+
+  getWikilinkSuggestions() {
+    const counts = new Map();
+    for (const note of Object.values(this.notes)) {
+      const k = (note.title || '').toLowerCase();
+      counts.set(k, (counts.get(k) || 0) + 1);
+    }
+    return Object.values(this.notes).map(note => {
+      const k = (note.title || '').toLowerCase();
+      if ((counts.get(k) || 0) > 1) {
+        return note.relPath.replace(/\.md$/i, '');
+      }
+      return note.title;
+    });
+  }
+
+  updateGraphLinks() {
+    for (const key of Object.keys(this.notes)) {
+      this.notes[key].backlinks = [];
+    }
+
+    for (const [srcKey, note] of Object.entries(this.notes)) {
       for (const target of note.outlinks) {
-        if (this.notes[target]) {
-          if (!this.notes[target].backlinks.includes(title)) {
-            this.notes[target].backlinks.push(title);
+        const targetKey = this.resolveNoteKey(target);
+        if (targetKey && this.notes[targetKey]) {
+          if (!this.notes[targetKey].backlinks.includes(srcKey)) {
+            this.notes[targetKey].backlinks.push(srcKey);
           }
         }
       }
@@ -965,6 +1069,44 @@ class ZenApp {
           });
         });
 
+        // Drag-and-Drop for folders
+        row.draggable = true;
+        row.addEventListener('dragstart', e => {
+          e.stopPropagation();
+          row.classList.add('is-dragging');
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', JSON.stringify({ type: 'folder', relPath: folderNode.path }));
+        });
+        row.addEventListener('dragend', () => {
+          row.classList.remove('is-dragging');
+          this.fileListEl.querySelectorAll('.drop-target').forEach(el => el.classList.remove('drop-target'));
+          this.fileListEl.classList.remove('drop-target-root');
+        });
+        row.addEventListener('dragover', e => {
+          e.preventDefault();
+          e.stopPropagation();
+          e.dataTransfer.dropEffect = 'move';
+          row.classList.add('drop-target');
+          this.fileListEl.classList.remove('drop-target-root');
+        });
+        row.addEventListener('dragleave', () => {
+          row.classList.remove('drop-target');
+        });
+        row.addEventListener('drop', e => {
+          e.preventDefault();
+          e.stopPropagation();
+          row.classList.remove('drop-target');
+          this.fileListEl.classList.remove('drop-target-root');
+          try {
+            const payload = JSON.parse(e.dataTransfer.getData('text/plain') || '{}');
+            if (payload.relPath && payload.relPath !== folderNode.path) {
+              this.moveItem(payload.relPath, folderNode.path);
+            }
+          } catch (err) {
+            console.warn('Invalid drag payload:', err);
+          }
+        });
+
         const childrenUl = document.createElement('ul');
         childrenUl.className = `tree-children ${isExpanded ? '' : 'collapsed'}`;
         renderFolderChildren(folderNode, childrenUl, depth + 1);
@@ -976,8 +1118,9 @@ class ZenApp {
       for (const note of sortedNotes) {
         const isArchived = (note.folder || '').startsWith('_archive');
         const li = document.createElement('li');
-        li.className = `tree-row tree-item ${this.activeNote === note.title ? 'active' : ''}`;
+        li.className = `tree-row tree-item ${this.activeNote === note.relPath ? 'active' : ''}`;
         li.style.paddingLeft = `${8 + depth * 14}px`;
+        li.draggable = true;
 
         const spacer = document.createElement('span');
         spacer.className = 'tree-chevron';
@@ -1001,20 +1144,20 @@ class ZenApp {
           archBtn.textContent = '📦';
           archBtn.addEventListener('click', e => {
             e.stopPropagation();
-            this.archiveNote(note.title);
+            this.archiveNote(note.relPath);
           });
           actions.appendChild(archBtn);
           li.appendChild(actions);
         }
 
         li.addEventListener('click', e => {
-          this.openNote(note.title, { newTab: e.ctrlKey || e.metaKey });
+          this.openNote(note.relPath, { newTab: e.ctrlKey || e.metaKey });
         });
 
         li.addEventListener('auxclick', e => {
           if (e.button === 1) {
             e.preventDefault();
-            this.openNote(note.title, { newTab: true });
+            this.openNote(note.relPath, { newTab: true });
           }
         });
 
@@ -1023,9 +1166,22 @@ class ZenApp {
           e.stopPropagation();
           this.showContextMenu(e.clientX, e.clientY, {
             type: 'note',
+            key: note.relPath,
             title: note.title,
             isArchive: isArchived
           });
+        });
+
+        li.addEventListener('dragstart', e => {
+          e.stopPropagation();
+          li.classList.add('is-dragging');
+          e.dataTransfer.effectAllowed = 'move';
+          e.dataTransfer.setData('text/plain', JSON.stringify({ type: 'note', relPath: note.relPath }));
+        });
+        li.addEventListener('dragend', () => {
+          li.classList.remove('is-dragging');
+          this.fileListEl.querySelectorAll('.drop-target').forEach(el => el.classList.remove('drop-target'));
+          this.fileListEl.classList.remove('drop-target-root');
         });
 
         containerEl.appendChild(li);
@@ -1034,6 +1190,141 @@ class ZenApp {
 
     renderFolderChildren(tree, this.fileListEl, 0);
     this.renderGlobalTags();
+  }
+
+  async moveItem(srcRelPath, destFolderRelPath = '') {
+    if (!srcRelPath) return;
+    const cleanDest = (destFolderRelPath || '').replace(/^\/+|\/+$/g, '');
+    const isFolder = !this.notes[srcRelPath];
+
+    if (isFolder && (cleanDest === srcRelPath || cleanDest.startsWith(`${srcRelPath}/`))) {
+      if (this.statusTime) this.statusTime.textContent = 'Cannot move folder into itself';
+      return;
+    }
+
+    if (this.isTauri && this.vaultDir) {
+      try {
+        await this.flushAllSaves();
+        const newRelPath = await this.invoke('move_item', {
+          vaultDir: this.vaultDir,
+          srcRelPath,
+          destFolderRelPath: cleanDest
+        });
+        // Migrate openTabs, activeNote, history, noteModes before sync
+        if (!isFolder) {
+          this._migrateNoteKey(srcRelPath, newRelPath);
+        } else {
+          this._migrateFolderKeys(srcRelPath, newRelPath);
+        }
+        await this.syncVaultFromDisk();
+        if (cleanDest) this.expandedFolders.add(cleanDest);
+        this.renderFileList();
+        this.renderTabs();
+        this.updateNoteHeader();
+        this.scheduleGitSnapshot(newRelPath);
+        if (this.statusTime) this.statusTime.textContent = 'Moved';
+      } catch (err) {
+        console.error('Failed to move item:', err);
+        if (this.statusTime) this.statusTime.textContent = String(err);
+      }
+      return;
+    }
+
+    // Browser fallback move
+    if (!isFolder) {
+      const note = this.notes[srcRelPath];
+      if (!note) return;
+      const newRelPath = this.makeRelPath(note.title, cleanDest);
+      if (newRelPath === srcRelPath) return;
+      if (this.notes[newRelPath]) {
+        if (this.statusTime) this.statusTime.textContent = 'Item already exists in destination';
+        return;
+      }
+      delete this.notes[srcRelPath];
+      note.folder = cleanDest;
+      note.relPath = newRelPath;
+      note.modified = Math.floor(Date.now() / 1000);
+      this.notes[newRelPath] = note;
+      this._migrateNoteKey(srcRelPath, newRelPath);
+      if (cleanDest) {
+        this.addFolderAncestors(cleanDest);
+        this.expandedFolders.add(cleanDest);
+      }
+    } else {
+      const folderName = srcRelPath.split('/').filter(Boolean).pop();
+      const newFolderPath = cleanDest ? `${cleanDest}/${folderName}` : folderName;
+      if (newFolderPath === srcRelPath) return;
+
+      const nextFolders = new Set();
+      for (const f of this.folders) {
+        if (f === srcRelPath) nextFolders.add(newFolderPath);
+        else if (f.startsWith(`${srcRelPath}/`)) nextFolders.add(`${newFolderPath}${f.slice(srcRelPath.length)}`);
+        else nextFolders.add(f);
+      }
+      this.folders = nextFolders;
+      if (cleanDest) {
+        this.addFolderAncestors(cleanDest);
+        this.expandedFolders.add(cleanDest);
+      }
+      this.expandedFolders.add(newFolderPath);
+
+      const nextNotes = {};
+      for (const [k, nObj] of Object.entries(this.notes)) {
+        if (nObj.folder === srcRelPath || (nObj.folder && nObj.folder.startsWith(`${srcRelPath}/`))) {
+          const updatedFolder = `${newFolderPath}${nObj.folder.slice(srcRelPath.length)}`;
+          const newKey = this.makeRelPath(nObj.title, updatedFolder);
+          nObj.folder = updatedFolder;
+          nObj.relPath = newKey;
+          nextNotes[newKey] = nObj;
+          this._migrateNoteKey(k, newKey);
+        } else {
+          nextNotes[k] = nObj;
+        }
+      }
+      this.notes = nextNotes;
+    }
+
+    this.updateGraphLinks();
+    this.persistBrowserVault();
+    this.renderFileList();
+    this.renderTabs();
+    this.updateNoteHeader();
+    if (this.statusTime) this.statusTime.textContent = 'Moved';
+  }
+
+  _migrateNoteKey(oldKey, newKey) {
+    if (!oldKey || !newKey || oldKey === newKey) return;
+    if (this.noteModes[oldKey]) {
+      this.noteModes[newKey] = this.noteModes[oldKey];
+      delete this.noteModes[oldKey];
+      localStorage.setItem('zen_notes_modes', JSON.stringify(this.noteModes));
+    }
+    if (this.browserSnapshots[oldKey]) {
+      this.browserSnapshots[newKey] = this.browserSnapshots[oldKey];
+      delete this.browserSnapshots[oldKey];
+    }
+    this.openTabs = this.openTabs.map(t => (t === oldKey ? newKey : t));
+    this.history = this.history.map(t => (t === oldKey ? newKey : t));
+    if (this.activeNote === oldKey) {
+      this.activeNote = newKey;
+    }
+  }
+
+  _migrateFolderKeys(oldPrefix, newPrefix) {
+    if (!oldPrefix || !newPrefix || oldPrefix === newPrefix) return;
+    const prefixSlash = `${oldPrefix}/`;
+    const mapKey = k => (k.startsWith(prefixSlash) ? `${newPrefix}/${k.slice(prefixSlash.length)}` : k);
+    this.openTabs = this.openTabs.map(mapKey);
+    this.history = this.history.map(mapKey);
+    if (this.activeNote && this.activeNote.startsWith(prefixSlash)) {
+      this.activeNote = mapKey(this.activeNote);
+    }
+    const nextModes = {};
+    for (const [k, v] of Object.entries(this.noteModes)) {
+      nextModes[mapKey(k)] = v;
+    }
+    this.noteModes = nextModes;
+    localStorage.setItem('zen_notes_modes', JSON.stringify(this.noteModes));
   }
 
   expandAllFolders() {
@@ -1095,7 +1386,7 @@ class ZenApp {
       this.expandedFolders.add(folderPath);
     }
 
-    await this.openNote(cleanTitle, { folder: folderPath });
+    await this.openNote(this.makeRelPath(cleanTitle, folderPath), { folder: folderPath, title: cleanTitle });
     this.markdownInput.focus();
   }
 
@@ -1139,43 +1430,54 @@ class ZenApp {
       else nextFolders.add(f);
     }
     this.folders = nextFolders;
-    for (const note of Object.values(this.notes)) {
-      if (note.folder === folderPath) {
-        note.folder = newFolderPath;
-        note.relPath = `${newFolderPath}/${note.title}.md`;
-      } else if (note.folder && note.folder.startsWith(`${folderPath}/`)) {
-        note.folder = `${newFolderPath}${note.folder.slice(folderPath.length)}`;
-        note.relPath = `${note.folder}/${note.title}.md`;
+    const nextNotes = {};
+    for (const [k, note] of Object.entries(this.notes)) {
+      if (note.folder === folderPath || (note.folder && note.folder.startsWith(`${folderPath}/`))) {
+        const nextFolder = note.folder === folderPath
+          ? newFolderPath
+          : `${newFolderPath}${note.folder.slice(folderPath.length)}`;
+        const newKey = this.makeRelPath(note.title, nextFolder);
+        note.folder = nextFolder;
+        note.relPath = newKey;
+        nextNotes[newKey] = note;
+        this._migrateNoteKey(k, newKey);
+      } else {
+        nextNotes[k] = note;
       }
     }
+    this.notes = nextNotes;
+    this.updateGraphLinks();
     this.persistBrowserVault();
     this.renderFileList();
     this.updateNoteHeader();
   }
 
-  async renameNotePrompt(oldTitle) {
+  async renameNotePrompt(noteKey) {
+    const note = this.notes[noteKey];
+    const oldTitle = note ? note.title : noteKey;
     const newTitle = await this.promptInputModal(
       `Rename Note "${oldTitle}"`,
       'New note title...',
       oldTitle
     );
     if (!newTitle || newTitle.trim() === oldTitle) return;
-    await this.renameNoteByTitle(oldTitle, newTitle);
+    await this.renameNoteByTitle(noteKey, newTitle);
   }
 
-  async duplicateNote(title) {
-    const note = this.notes[title];
+  async duplicateNote(noteKey) {
+    const note = this.notes[noteKey];
     if (!note) return;
 
     if (this.isTauri && this.vaultDir && note.filePath) {
       try {
-        await this.flushNoteSave(title);
+        await this.flushNoteSave(noteKey);
         const meta = await this.invoke('duplicate_note', {
           vaultDir: this.vaultDir,
           filePath: note.filePath
         });
         await this.syncVaultFromDisk();
-        await this.openNote(meta.title, { newTab: true });
+        const copyKey = meta.rel_path || this.makeRelPath(meta.title, meta.folder || '');
+        await this.openNote(copyKey, { newTab: true });
       } catch (err) {
         console.error('Failed to duplicate note:', err);
       }
@@ -1183,17 +1485,19 @@ class ZenApp {
     }
 
     // Browser fallback
-    let copyTitle = `${title} Copy`;
+    let copyTitle = `${note.title} Copy`;
+    let copyKey = this.makeRelPath(copyTitle, note.folder || '');
     let idx = 2;
-    while (this.notes[copyTitle]) {
-      copyTitle = `${title} Copy ${idx++}`;
+    while (this.notes[copyKey]) {
+      copyTitle = `${note.title} Copy ${idx++}`;
+      copyKey = this.makeRelPath(copyTitle, note.folder || '');
     }
     const now = Math.floor(Date.now() / 1000);
     const { outlinks, tags } = this.parseMetadata(note.content);
-    this.notes[copyTitle] = {
+    this.notes[copyKey] = {
       title: copyTitle,
       folder: note.folder || '',
-      relPath: note.folder ? `${note.folder}/${copyTitle}.md` : `${copyTitle}.md`,
+      relPath: copyKey,
       modified: now,
       content: note.content,
       outlinks,
@@ -1204,7 +1508,7 @@ class ZenApp {
     this.persistBrowserVault();
     this.renderFileList();
     this.renderCalendar();
-    await this.openNote(copyTitle, { newTab: true });
+    await this.openNote(copyKey, { newTab: true });
   }
 
   async deleteItemPermanently(type, identifier) {
@@ -1285,15 +1589,16 @@ class ZenApp {
     }
   }
 
-  async archiveNote(title) {
-    const note = this.notes[title];
+  async archiveNote(noteKey) {
+    const note = this.notes[noteKey];
     if (!note) return;
 
     if (this.isTauri && this.vaultDir) {
       try {
-        await this.flushNoteSave(title);
-        const relPath = note.relPath || (note.folder ? `${note.folder}/${title}.md` : `${title}.md`);
-        await this.invoke('archive_item', { vaultDir: this.vaultDir, relPath });
+        await this.flushNoteSave(noteKey);
+        const relPath = note.relPath || noteKey;
+        const newRel = await this.invoke('archive_item', { vaultDir: this.vaultDir, relPath });
+        this._migrateNoteKey(noteKey, newRel);
         await this.syncVaultFromDisk();
       } catch (err) {
         console.error('Failed to archive note:', err);
@@ -1303,11 +1608,17 @@ class ZenApp {
 
     const archiveFolder = '_archive';
     this.addFolderAncestors(archiveFolder);
+    const newKey = `_archive/${note.title}.md`;
+    delete this.notes[noteKey];
     note.folder = archiveFolder;
-    note.relPath = `_archive/${title}.md`;
+    note.relPath = newKey;
     note.modified = Math.floor(Date.now() / 1000);
+    this.notes[newKey] = note;
+    this._migrateNoteKey(noteKey, newKey);
+    this.updateGraphLinks();
     this.persistBrowserVault();
     this.renderFileList();
+    this.renderTabs();
     this.updateNoteHeader();
   }
 
@@ -1341,15 +1652,23 @@ class ZenApp {
     this.folders = nextFolders;
     this.addFolderAncestors(targetPrefix);
 
-    for (const note of Object.values(this.notes)) {
-      if (note.folder === folderPath) {
-        note.folder = targetPrefix;
-        note.relPath = `${targetPrefix}/${note.title}.md`;
-      } else if (note.folder && note.folder.startsWith(`${folderPath}/`)) {
-        note.folder = `${targetPrefix}${note.folder.slice(folderPath.length)}`;
-        note.relPath = `${note.folder}/${note.title}.md`;
+    const nextNotes = {};
+    for (const [k, note] of Object.entries(this.notes)) {
+      if (note.folder === folderPath || (note.folder && note.folder.startsWith(`${folderPath}/`))) {
+        const nextFolder = note.folder === folderPath
+          ? targetPrefix
+          : `${targetPrefix}${note.folder.slice(folderPath.length)}`;
+        const newKey = this.makeRelPath(note.title, nextFolder);
+        note.folder = nextFolder;
+        note.relPath = newKey;
+        nextNotes[newKey] = note;
+        this._migrateNoteKey(k, newKey);
+      } else {
+        nextNotes[k] = note;
       }
     }
+    this.notes = nextNotes;
+    this.updateGraphLinks();
 
     this.persistBrowserVault();
     this.renderFileList();
@@ -1396,15 +1715,15 @@ class ZenApp {
         onClick: () => this.deleteItemPermanently('folder', target.path)
       });
     } else if (target.type === 'note') {
-      const note = this.notes[target.title];
-      const relPath =
-        note?.relPath || (note?.folder ? `${note.folder}/${target.title}.md` : `${target.title}.md`);
+      const noteKey = target.key || target.title;
+      const note = this.notes[noteKey];
+      const relPath = note?.relPath || noteKey;
       const fullPath = note?.filePath || relPath;
 
       items.push(
-        { label: '📑 Open in New Tab', onClick: () => this.openNote(target.title, { newTab: true }) },
-        { label: '✏️ Rename Note', onClick: () => this.renameNotePrompt(target.title) },
-        { label: '🧬 Duplicate Note', onClick: () => this.duplicateNote(target.title) },
+        { label: '📑 Open in New Tab', onClick: () => this.openNote(noteKey, { newTab: true }) },
+        { label: '✏️ Rename Note', onClick: () => this.renameNotePrompt(noteKey) },
+        { label: '🧬 Duplicate Note', onClick: () => this.duplicateNote(noteKey) },
         { divider: true },
         { label: '📋 Copy Path', onClick: () => this.copyToClipboard(fullPath, 'Path copied') },
         { label: '📋 Copy Relative Path', onClick: () => this.copyToClipboard(relPath, 'Relative path copied') },
@@ -1413,13 +1732,13 @@ class ZenApp {
       if (!target.isArchive) {
         items.push({
           label: '📦 Move to Archive',
-          onClick: () => this.archiveNote(target.title)
+          onClick: () => this.archiveNote(noteKey)
         });
       }
       items.push({
         label: '🗑️ Delete Permanently',
         danger: true,
-        onClick: () => this.deleteItemPermanently('note', target.title)
+        onClick: () => this.deleteItemPermanently('note', noteKey)
       });
     } else if (target.type === 'editor') {
       const selected = this.markdownInput.getSelectedText();
@@ -1491,7 +1810,15 @@ class ZenApp {
         {
           label: '<> Code',
           onClick: () => this.markdownInput.wrapSelection('`', '`', 'code')
-        }
+        },
+        { divider: true },
+        { label: 'H1  Heading 1', onClick: () => this.markdownInput.applyBlockFormat('h1') },
+        { label: 'H2  Heading 2', onClick: () => this.markdownInput.applyBlockFormat('h2') },
+        { label: 'H3  Heading 3', onClick: () => this.markdownInput.applyBlockFormat('h3') },
+        { label: '•  Bullet List', onClick: () => this.markdownInput.applyBlockFormat('bullet') },
+        { label: '☑  Checklist', onClick: () => this.markdownInput.applyBlockFormat('checklist') },
+        { label: '❝  Blockquote', onClick: () => this.markdownInput.applyBlockFormat('blockquote') },
+        { label: '¶  Plain Paragraph', onClick: () => this.markdownInput.applyBlockFormat('paragraph') }
       );
     }
 
@@ -1596,26 +1923,29 @@ class ZenApp {
 
   renderTabs() {
     this.tabsContainerEl.innerHTML = '';
-    for (const title of this.openTabs) {
+    for (const noteKey of this.openTabs) {
+      const note = this.notes[noteKey];
+      const displayTitle = note ? note.title : noteKey.replace(/\.md$/i, '');
       const tab = document.createElement('div');
-      tab.className = `tab ${this.activeNote === title ? 'active' : ''}`;
+      tab.className = `tab ${this.activeNote === noteKey ? 'active' : ''}`;
+      tab.title = noteKey;
       tab.innerHTML = `
-        <span>${this.escapeHtml(title)}</span>
+        <span>${this.escapeHtml(displayTitle)}</span>
         <span class="tab-close" title="Close tab">×</span>
       `;
 
       tab.addEventListener('click', e => {
         if (e.target.classList.contains('tab-close')) {
-          this.closeTab(title);
+          this.closeTab(noteKey);
         } else {
-          this.openNote(title, { newTab: true });
+          this.openNote(noteKey, { newTab: true });
         }
       });
 
       tab.addEventListener('auxclick', e => {
         if (e.button === 1) {
           e.preventDefault();
-          this.closeTab(title);
+          this.closeTab(noteKey);
         }
       });
 
@@ -1673,8 +2003,8 @@ class ZenApp {
     this.updateNavButtons();
   }
 
-  async openNote(title, optionsOrContent = {}) {
-    if (!title) return;
+  async openNote(targetOrKey, optionsOrContent = {}) {
+    if (!targetOrKey) return;
 
     const opts =
       typeof optionsOrContent === 'string'
@@ -1684,9 +2014,30 @@ class ZenApp {
     const initialContent = opts.initialContent ?? null;
     const newTab = Boolean(opts.newTab);
     const recordHistory = opts.recordHistory !== false;
-    const folderRelPath = opts.folder ?? '';
+    const explicitFolder = opts.folder;
+    const lineIndex = typeof opts.lineIndex === 'number' ? opts.lineIndex : null;
 
-    if (!this.notes[title]) {
+    let noteKey = null;
+    if (this.notes[targetOrKey]) {
+      noteKey = targetOrKey;
+    } else if (typeof explicitFolder === 'string') {
+      const baseTitle = opts.title || targetOrKey.replace(/\.md$/i, '').split('/').pop();
+      const candidate = this.makeRelPath(baseTitle, explicitFolder);
+      if (this.notes[candidate]) noteKey = candidate;
+    } else {
+      noteKey = this.resolveNoteKey(targetOrKey);
+    }
+
+    if (!noteKey) {
+      let folderRelPath = explicitFolder ?? '';
+      let title = opts.title || targetOrKey.replace(/\.md$/i, '');
+      if (!explicitFolder && title.includes('/')) {
+        const parts = title.split('/').filter(Boolean);
+        title = parts.pop() || 'Untitled';
+        folderRelPath = parts.join('/');
+      }
+      noteKey = this.makeRelPath(title, folderRelPath);
+
       const content = initialContent ?? `# ${title}\n\nStart writing here...\n`;
       const { outlinks, tags } = this.parseMetadata(content);
       const now = Math.floor(Date.now() / 1000);
@@ -1699,11 +2050,10 @@ class ZenApp {
             folderRelPath: folderRelPath || null
           });
           await this.invoke('save_note', { filePath, content });
-          const relPath = folderRelPath ? `${folderRelPath}/${title}.md` : `${title}.md`;
-          this.notes[title] = {
+          this.notes[noteKey] = {
             title,
             filePath,
-            relPath,
+            relPath: noteKey,
             folder: folderRelPath,
             modified: now,
             content,
@@ -1718,10 +2068,10 @@ class ZenApp {
           return;
         }
       } else {
-        this.notes[title] = {
+        this.notes[noteKey] = {
           title,
           folder: folderRelPath,
-          relPath: folderRelPath ? `${folderRelPath}/${title}.md` : `${title}.md`,
+          relPath: noteKey,
           modified: now,
           content,
           outlinks,
@@ -1729,7 +2079,7 @@ class ZenApp {
           tags
         };
         if (folderRelPath) this.addFolderAncestors(folderRelPath);
-        this.recordBrowserSnapshot(title, content);
+        this.recordBrowserSnapshot(noteKey, content);
         this.persistBrowserVault();
       }
 
@@ -1738,41 +2088,41 @@ class ZenApp {
       this.renderCalendar();
     } else if (
       this.isTauri &&
-      this.notes[title].filePath &&
-      !this.pendingSaves.has(title)
+      this.notes[noteKey].filePath &&
+      !this.pendingSaves.has(noteKey)
     ) {
       try {
         const diskContent = await this.invoke('read_note', {
-          filePath: this.notes[title].filePath
+          filePath: this.notes[noteKey].filePath
         });
-        this.notes[title].content = diskContent;
+        this.notes[noteKey].content = diskContent;
         const { outlinks, tags } = this.parseMetadata(diskContent);
-        this.notes[title].outlinks = outlinks;
-        this.notes[title].tags = tags;
+        this.notes[noteKey].outlinks = outlinks;
+        this.notes[noteKey].tags = tags;
         this.updateGraphLinks();
       } catch (err) {
-        console.error(`Failed to read note '${title}' from disk:`, err);
+        console.error(`Failed to read note '${noteKey}' from disk:`, err);
       }
     }
 
-    if (this.openTabs.includes(title)) {
+    if (this.openTabs.includes(noteKey)) {
       // Already open
     } else if (!newTab && this.activeNote && this.openTabs.includes(this.activeNote)) {
       const idx = this.openTabs.indexOf(this.activeNote);
-      this.openTabs[idx] = title;
+      this.openTabs[idx] = noteKey;
     } else {
-      this.openTabs.push(title);
+      this.openTabs.push(noteKey);
     }
 
-    this.activeNote = title;
+    this.activeNote = noteKey;
     if (recordHistory) {
-      this.recordNavigationHistory(title);
+      this.recordNavigationHistory(noteKey);
     } else {
       this.updateNavButtons();
     }
 
-    if (this.notes[title].folder) {
-      const parts = this.notes[title].folder.split('/').filter(Boolean);
+    if (this.notes[noteKey].folder) {
+      const parts = this.notes[noteKey].folder.split('/').filter(Boolean);
       let acc = '';
       for (const p of parts) {
         acc = acc ? `${acc}/${p}` : p;
@@ -1780,7 +2130,7 @@ class ZenApp {
       }
     }
 
-    this.markdownInput.value = this.notes[title].content;
+    this.markdownInput.value = this.notes[noteKey].content;
     this.updateNoteHeader();
     this.updateStats();
     this.renderTabs();
@@ -1792,11 +2142,29 @@ class ZenApp {
       this.renderHistoryPanel();
     }
 
-    if (!this.isEditMode) {
-      this.renderMarkdown();
-    }
-
+    this.applyModeUI(this.getNoteMode(noteKey), { focusEditor: false });
     this.hideGraph();
+
+    if (lineIndex !== null && lineIndex >= 0) {
+      setTimeout(() => {
+        if (this.isEditMode) {
+          this.markdownInput.scrollToLine(lineIndex);
+        } else {
+          const lineText = (this.notes[noteKey].content.split('\n')[lineIndex] || '')
+            .replace(/^#{1,6}\s+/, '')
+            .trim();
+          if (lineText) {
+            const blocks = this.markdownOutput.querySelectorAll('h1, h2, h3, p, li, pre, blockquote, td');
+            for (const b of blocks) {
+              if (b.textContent && b.textContent.includes(lineText.slice(0, 32))) {
+                b.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                break;
+              }
+            }
+          }
+        }
+      }, 25);
+    }
 
     if (!this.isTauri) {
       this.persistBrowserVault();
@@ -1905,32 +2273,35 @@ class ZenApp {
     await this.renameNoteByTitle(this.activeNote, rawNewTitle);
   }
 
-  async renameNoteByTitle(oldTitle, rawNewTitle) {
-    if (this.isRenaming || !oldTitle || !this.notes[oldTitle]) return;
+  async renameNoteByTitle(oldKey, rawNewTitle) {
+    if (this.isRenaming || !oldKey || !this.notes[oldKey]) return;
 
+    const note = this.notes[oldKey];
+    const oldTitle = note.title;
     const cleanNewTitle = this.sanitizeTitle(rawNewTitle);
+    const targetRelPath = this.makeRelPath(cleanNewTitle, note.folder || '');
 
     if (!rawNewTitle.trim() || cleanNewTitle === oldTitle) {
-      if (oldTitle === this.activeNote && this.noteTitleInput) {
+      if (oldKey === this.activeNote && this.noteTitleInput) {
         this.noteTitleInput.value = oldTitle;
       }
       return;
     }
 
-    if (this.notes[cleanNewTitle]) {
-      if (oldTitle === this.activeNote && this.noteTitleInput) {
+    if (this.notes[targetRelPath]) {
+      if (oldKey === this.activeNote && this.noteTitleInput) {
         this.noteTitleInput.value = oldTitle;
       }
-      if (this.statusTime) this.statusTime.textContent = `Note "${cleanNewTitle}" already exists`;
+      if (this.statusTime) this.statusTime.textContent = `Note "${cleanNewTitle}" already exists in this folder`;
       return;
     }
 
     this.isRenaming = true;
     try {
-      const note = this.notes[oldTitle];
-      await this.flushNoteSave(oldTitle);
+      await this.flushNoteSave(oldKey);
 
       let finalTitle = cleanNewTitle;
+      let finalKey = targetRelPath;
 
       if (this.isTauri && this.vaultDir && note.filePath) {
         const meta = await this.invoke('rename_note', {
@@ -1939,29 +2310,20 @@ class ZenApp {
           newTitle: cleanNewTitle
         });
         finalTitle = meta.title;
+        finalKey = meta.rel_path || this.makeRelPath(finalTitle, meta.folder || '');
         note.filePath = meta.file_path;
-        note.relPath = meta.rel_path;
+        note.relPath = finalKey;
         note.folder = meta.folder;
         note.modified = meta.modified;
       } else {
         note.modified = Math.floor(Date.now() / 1000);
-        note.relPath = note.folder ? `${note.folder}/${finalTitle}.md` : `${finalTitle}.md`;
+        note.relPath = finalKey;
       }
 
-      delete this.notes[oldTitle];
+      delete this.notes[oldKey];
       note.title = finalTitle;
-      this.notes[finalTitle] = note;
-
-      if (this.browserSnapshots[oldTitle]) {
-        this.browserSnapshots[finalTitle] = this.browserSnapshots[oldTitle];
-        delete this.browserSnapshots[oldTitle];
-      }
-
-      this.openTabs = this.openTabs.map(t => (t === oldTitle ? finalTitle : t));
-      this.history = this.history.map(t => (t === oldTitle ? finalTitle : t));
-      if (this.activeNote === oldTitle) {
-        this.activeNote = finalTitle;
-      }
+      this.notes[finalKey] = note;
+      this._migrateNoteKey(oldKey, finalKey);
 
       // Auto-Link Refactoring across all notes in vault: [[Old Title]] -> [[New Title]]
       const linkPattern = new RegExp(
@@ -2019,7 +2381,7 @@ class ZenApp {
       }
     } catch (err) {
       console.error('Failed to rename note:', err);
-      if (oldTitle === this.activeNote && this.noteTitleInput) {
+      if (oldKey === this.activeNote && this.noteTitleInput) {
         this.noteTitleInput.value = oldTitle;
       }
       if (this.statusTime) this.statusTime.textContent = 'Rename failed';
@@ -2219,7 +2581,7 @@ class ZenApp {
       return;
     }
 
-    for (const commit of commits) {
+    commits.forEach((commit, idx) => {
       const li = document.createElement('li');
       li.className = 'history-item';
 
@@ -2232,16 +2594,115 @@ class ZenApp {
       const dateStr = (commit.date || '').slice(0, 19);
       metaEl.textContent = `${commit.short_hash} · ${dateStr}`;
 
+      const actionsRow = document.createElement('div');
+      actionsRow.className = 'history-actions-row';
+
+      const diffBtn = document.createElement('button');
+      diffBtn.className = 'history-diff-btn';
+      diffBtn.textContent = 'Preview Diff';
+
       const restoreBtn = document.createElement('button');
       restoreBtn.className = 'history-restore-btn';
-      restoreBtn.textContent = 'Restore this version';
+      restoreBtn.textContent = 'Restore';
       restoreBtn.addEventListener('click', () => {
         this.restoreNoteVersion(this.activeNote, commit);
       });
 
-      li.append(msgEl, metaEl, restoreBtn);
+      const diffBox = document.createElement('div');
+      diffBox.className = 'history-diff-container hidden';
+
+      diffBtn.addEventListener('click', async () => {
+        if (!diffBox.classList.contains('hidden')) {
+          diffBox.classList.add('hidden');
+          diffBtn.textContent = 'Preview Diff';
+          return;
+        }
+        diffBtn.textContent = 'Hide Diff';
+        diffBox.classList.remove('hidden');
+        if (diffBox.dataset.loaded === '1') return;
+
+        diffBox.textContent = 'Loading diff...';
+        let diffText = '';
+        if (this.isTauri && note.filePath) {
+          try {
+            diffText = await this.invoke('get_commit_diff', {
+              filePath: note.filePath,
+              commitHash: commit.hash
+            });
+          } catch (err) {
+            diffBox.textContent = `Error: ${err}`;
+            return;
+          }
+        } else {
+          const prevContent = commits[idx + 1]?.content ?? '';
+          diffText = this.computeSimpleLineDiff(prevContent, commit.content ?? '');
+        }
+
+        diffBox.innerHTML = '';
+        if (!diffText || !diffText.trim()) {
+          diffBox.textContent = 'No line changes in this snapshot.';
+        } else {
+          for (const line of diffText.split('\n')) {
+            const lineEl = document.createElement('div');
+            if (line.startsWith('+') && !line.startsWith('+++')) {
+              lineEl.className = 'diff-line diff-add';
+            } else if (line.startsWith('-') && !line.startsWith('---')) {
+              lineEl.className = 'diff-line diff-del';
+            } else if (line.startsWith('@@')) {
+              lineEl.className = 'diff-line diff-hunk';
+            } else {
+              lineEl.className = 'diff-line diff-ctx';
+            }
+            lineEl.textContent = line || ' ';
+            diffBox.appendChild(lineEl);
+          }
+        }
+        diffBox.dataset.loaded = '1';
+      });
+
+      actionsRow.append(diffBtn, restoreBtn);
+      li.append(msgEl, metaEl, actionsRow, diffBox);
       this.historyListEl.appendChild(li);
+    });
+  }
+
+  computeSimpleLineDiff(oldText, newText) {
+    const a = (oldText || '').split('\n');
+    const b = (newText || '').split('\n');
+    const out = ['@@ Browser Snapshot Diff @@'];
+    let i = 0;
+    let j = 0;
+    while (i < a.length || j < b.length) {
+      if (i < a.length && j < b.length && a[i] === b[j]) {
+        out.push(` ${a[i]}`);
+        i++;
+        j++;
+      } else {
+        const nextInB = i < a.length ? b.indexOf(a[i], j) : -1;
+        const nextInA = j < b.length ? a.indexOf(b[j], i) : -1;
+        if (nextInB !== -1 && (nextInA === -1 || nextInB - j <= nextInA - i)) {
+          while (j < nextInB) {
+            out.push(`+${b[j]}`);
+            j++;
+          }
+        } else if (nextInA !== -1) {
+          while (i < nextInA) {
+            out.push(`-${a[i]}`);
+            i++;
+          }
+        } else {
+          if (i < a.length) {
+            out.push(`-${a[i]}`);
+            i++;
+          }
+          if (j < b.length) {
+            out.push(`+${b[j]}`);
+            j++;
+          }
+        }
+      }
     }
+    return out.join('\n');
   }
 
   async restoreNoteVersion(title, commit) {
@@ -2346,11 +2807,14 @@ class ZenApp {
     if (note.backlinks.length === 0) {
       this.backlinksListEl.innerHTML = '<li class="empty-state">No backlinks yet</li>';
     } else {
-      for (const source of note.backlinks) {
+      for (const sourceKey of note.backlinks) {
+        const sourceNote = this.notes[sourceKey];
+        const sourceLabel = sourceNote ? sourceNote.title : sourceKey;
         const li = document.createElement('li');
         li.className = 'link-item';
-        li.innerHTML = `← <span>${this.escapeHtml(source)}</span>`;
-        li.addEventListener('click', e => this.openNote(source, { newTab: e.ctrlKey || e.metaKey }));
+        li.title = sourceKey;
+        li.innerHTML = `← <span>${this.escapeHtml(sourceLabel)}</span>`;
+        li.addEventListener('click', e => this.openNote(sourceKey, { newTab: e.ctrlKey || e.metaKey }));
         li.addEventListener('auxclick', e => {
           if (e.button === 1) {
             e.preventDefault();
@@ -2406,6 +2870,19 @@ class ZenApp {
       return `\u0000CODE${idx}\u0000`;
     });
 
+    // Images ![alt](src) (protect from wikilink/italic regexes)
+    const imgSlots = [];
+    out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, src) => {
+      const idx = imgSlots.length;
+      const decodedSrc = src.replace(/&amp;/g, '&');
+      const cached = this.imageAssetCache.get(decodedSrc) || this.browserAssets[decodedSrc];
+      const initialSrc = cached || (decodedSrc.startsWith('http') || decodedSrc.startsWith('data:') ? decodedSrc : '');
+      imgSlots.push(
+        `<img class="md-image" src="${this.escapeAttr(initialSrc)}" data-asset-src="${this.escapeAttr(decodedSrc)}" alt="${this.escapeAttr(alt)}">`
+      );
+      return `\u0000IMG${idx}\u0000`;
+    });
+
     // Wikilinks [[target]] or [[target|alias]]
     out = out.replace(/\[\[(.*?)\]\]/g, (_, p1) => {
       const parts = p1.split('|');
@@ -2423,7 +2900,8 @@ class ZenApp {
     // Tags
     out = out.replace(/(^|\s)(#[a-zA-Z0-9_\-]+)/g, '$1<span class="md-tag">$2</span>');
 
-    // Restore inline code
+    // Restore images & inline code
+    out = out.replace(/\u0000IMG(\d+)\u0000/g, (_, idx) => imgSlots[Number(idx)]);
     out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)]);
     return out;
   }
@@ -2619,6 +3097,29 @@ class ZenApp {
 
     this.markdownOutput.innerHTML = blocks.join('\n');
 
+    // Resolve local vault asset images in View Mode
+    this.markdownOutput.querySelectorAll('img[data-asset-src]').forEach(async img => {
+      const assetRel = img.getAttribute('data-asset-src');
+      if (!assetRel || assetRel.startsWith('http') || assetRel.startsWith('data:')) return;
+      const cached = this.imageAssetCache.get(assetRel) || this.browserAssets[assetRel];
+      if (cached) {
+        img.src = cached;
+        return;
+      }
+      if (this.isTauri && this.vaultDir) {
+        try {
+          const dataUri = await this.invoke('read_image_asset', {
+            vaultDir: this.vaultDir,
+            relPath: assetRel
+          });
+          this.imageAssetCache.set(assetRel, dataUri);
+          img.src = dataUri;
+        } catch (err) {
+          console.warn('Could not load image asset:', assetRel, err);
+        }
+      }
+    });
+
     // Attach click & middle-click events to rendered wikilinks
     this.markdownOutput.querySelectorAll('.wikilink').forEach(el => {
       el.addEventListener('click', e => {
@@ -2689,22 +3190,62 @@ class ZenApp {
     }
   }
 
-  toggleViewMode() {
-    this.isEditMode = !this.isEditMode;
-    if (this.isEditMode) {
+  async handlePasteImage(file, dataUrl) {
+    const mime = file?.type || 'image/png';
+    const ext = mime.includes('jpeg') || mime.includes('jpg')
+      ? 'jpg'
+      : mime.includes('webp')
+        ? 'webp'
+        : mime.includes('gif')
+          ? 'gif'
+          : 'png';
+    const d = new Date();
+    const pad = n => String(n).padStart(2, '0');
+    const filename = `pasted-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}-${Math.floor(Math.random() * 1000)}.${ext}`;
+
+    if (this.isTauri && this.vaultDir) {
+      const relPath = await this.invoke('save_image_asset', {
+        vaultDir: this.vaultDir,
+        filename,
+        base64Data: dataUrl
+      });
+      this.imageAssetCache.set(relPath, dataUrl);
+      this.scheduleGitSnapshot(this.activeNote);
+      return relPath;
+    }
+
+    const relPath = `assets/${filename}`;
+    this.browserAssets[relPath] = dataUrl;
+    this.imageAssetCache.set(relPath, dataUrl);
+    this.persistBrowserVault();
+    return relPath;
+  }
+
+  applyModeUI(mode, { focusEditor = false } = {}) {
+    const isEdit = mode !== 'view';
+    if (isEdit) {
       this.editorView.classList.remove('hidden');
       this.renderedView.classList.add('hidden');
       this.modeIcon.textContent = '👁️';
       this.modeText.textContent = 'View';
-      this.markdownInput.focus();
+      if (focusEditor) this.markdownInput.focus();
     } else {
-      this.saveCurrentNote();
       this.renderMarkdown();
       this.editorView.classList.add('hidden');
       this.renderedView.classList.remove('hidden');
       this.modeIcon.textContent = '✏️';
       this.modeText.textContent = 'Edit';
     }
+  }
+
+  toggleViewMode() {
+    if (!this.activeNote) return;
+    const nextMode = this.isEditMode ? 'view' : 'edit';
+    if (nextMode === 'view') {
+      this.saveCurrentNote();
+    }
+    this.setNoteMode(this.activeNote, nextMode);
+    this.applyModeUI(nextMode, { focusEditor: nextMode === 'edit' });
   }
 
   openGraphView() {
@@ -2772,40 +3313,68 @@ class ZenApp {
     const q = query.toLowerCase().trim();
     this.searchResultsEl.innerHTML = '';
 
-    const results = Object.keys(this.notes).filter(title => {
-      const note = this.notes[title];
-      return (
-        title.toLowerCase().includes(q) ||
-        note.content.toLowerCase().includes(q) ||
-        (note.folder && note.folder.toLowerCase().includes(q))
-      );
-    });
+    const matches = [];
+    for (const [noteKey, note] of Object.entries(this.notes)) {
+      const titleMatch = note.title.toLowerCase().includes(q);
+      const folderMatch = note.folder && note.folder.toLowerCase().includes(q);
+      let lineIndex = -1;
+      let lineSnippet = '';
 
-    if (results.length === 0) {
+      if (q) {
+        const lines = (note.content || '').split('\n');
+        for (let idx = 0; idx < lines.length; idx++) {
+          if (lines[idx].toLowerCase().includes(q)) {
+            lineIndex = idx;
+            lineSnippet = lines[idx].trim();
+            break;
+          }
+        }
+      }
+
+      if (!q || titleMatch || folderMatch || lineIndex !== -1) {
+        matches.push({ noteKey, note, lineIndex, lineSnippet });
+      }
+    }
+
+    if (matches.length === 0) {
       this.searchResultsEl.innerHTML =
         '<li class="empty-state">No matching notes found. Press Enter to create.</li>';
       return;
     }
 
-    results.forEach((title, i) => {
-      const note = this.notes[title];
+    matches.forEach(({ noteKey, note, lineIndex, lineSnippet }, i) => {
       const li = document.createElement('li');
       li.className = `search-item ${i === 0 ? 'selected' : ''}`;
-      const preview = note.content.replace(/#|\*|`|\[\[|\]\]/g, '').slice(0, 64);
+      li.dataset.key = noteKey;
+      if (lineIndex >= 0) li.dataset.line = String(lineIndex);
+
       const folderPrefix = note.folder ? `[${note.folder}] ` : '';
+      const previewText =
+        lineIndex >= 0 && lineSnippet
+          ? lineSnippet.slice(0, 72)
+          : note.content.replace(/#|\*|`|\[\[|\]\]/g, '').slice(0, 64);
+      const lineBadge =
+        lineIndex >= 0 ? `<span class="search-item-line">L${lineIndex + 1}</span>` : '';
+
       li.innerHTML = `
-        <span class="search-item-title">${this.escapeHtml(title)}</span>
-        <span class="search-item-preview">${this.escapeHtml(folderPrefix + preview)}...</span>
+        <span class="search-item-title">${this.escapeHtml(note.title)}</span>
+        <span class="search-item-preview">${lineBadge}${this.escapeHtml(folderPrefix + previewText)}</span>
       `;
       li.addEventListener('click', e => {
         this.closeSearchModal();
-        this.openNote(title, { newTab: e.ctrlKey || e.metaKey });
+        this.openNote(noteKey, {
+          newTab: e.ctrlKey || e.metaKey,
+          lineIndex: lineIndex >= 0 ? lineIndex : undefined
+        });
       });
       li.addEventListener('auxclick', e => {
         if (e.button === 1) {
           e.preventDefault();
           this.closeSearchModal();
-          this.openNote(title, { newTab: true });
+          this.openNote(noteKey, {
+            newTab: true,
+            lineIndex: lineIndex >= 0 ? lineIndex : undefined
+          });
         }
       });
       this.searchResultsEl.appendChild(li);
@@ -2883,6 +3452,36 @@ class ZenApp {
       this.showContextMenu(e.clientX, e.clientY, { type: 'editor' });
     });
 
+    // File Tree Root Drop Zone
+    if (this.fileListEl) {
+      this.fileListEl.addEventListener('dragover', e => {
+        if (e.target === this.fileListEl) {
+          e.preventDefault();
+          e.dataTransfer.dropEffect = 'move';
+          this.fileListEl.classList.add('drop-target-root');
+        }
+      });
+      this.fileListEl.addEventListener('dragleave', e => {
+        if (e.target === this.fileListEl) {
+          this.fileListEl.classList.remove('drop-target-root');
+        }
+      });
+      this.fileListEl.addEventListener('drop', e => {
+        if (e.target === this.fileListEl) {
+          e.preventDefault();
+          this.fileListEl.classList.remove('drop-target-root');
+          try {
+            const payload = JSON.parse(e.dataTransfer.getData('text/plain') || '{}');
+            if (payload.relPath) {
+              this.moveItem(payload.relPath, '');
+            }
+          } catch (err) {
+            console.warn('Invalid root drop payload:', err);
+          }
+        }
+      });
+    }
+
     // Tree Toolbar
     document.getElementById('new-folder-btn')?.addEventListener('click', () => {
       this.createSubfolder('');
@@ -2908,7 +3507,7 @@ class ZenApp {
           this.markdownInput.focus();
         } else if (e.key === 'Escape') {
           e.preventDefault();
-          this.noteTitleInput.value = this.activeNote || '';
+          this.noteTitleInput.value = (this.activeNote && this.notes[this.activeNote]?.title) || '';
           this.noteTitleInput.blur();
         }
       });
@@ -2984,9 +3583,14 @@ class ZenApp {
         const openInNewTab = e.ctrlKey || e.metaKey;
         const selected = this.searchResultsEl.querySelector('.search-item.selected');
         if (selected) {
-          const title = selected.querySelector('.search-item-title').textContent;
+          const noteKey = selected.dataset.key || selected.querySelector('.search-item-title').textContent;
+          const lineAttr = selected.dataset.line;
+          const lineIdx = lineAttr !== undefined ? parseInt(lineAttr, 10) : undefined;
           this.closeSearchModal();
-          await this.openNote(title, { newTab: openInNewTab });
+          await this.openNote(noteKey, {
+            newTab: openInNewTab,
+            lineIndex: Number.isNaN(lineIdx) ? undefined : lineIdx
+          });
         } else if (this.searchInput.value.trim()) {
           const newTitle = this.searchInput.value.trim();
           this.closeSearchModal();
@@ -3024,6 +3628,12 @@ class ZenApp {
 
     // Global Keyboard Shortcuts
     window.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        this.openSearchModal();
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && (e.key.toLowerCase() === 'o' || e.key.toLowerCase() === 'k')) {
         e.preventDefault();
         if (this.searchModal.classList.contains('hidden')) {

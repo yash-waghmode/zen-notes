@@ -1823,3 +1823,187 @@ button:hover {
   font-size: 14px;
   font-weight: 600;
 }
+
+
+/* ==========================================================================
+   Zen Notes v0.4 Additions
+   ========================================================================== */
+
+/* Slash Command Menu */
+.slash-command-menu {
+  position: fixed;
+  min-width: 230px;
+  max-width: 300px;
+  max-height: 280px;
+  overflow-y: auto;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  box-shadow: 0 10px 28px var(--modal-shadow);
+  padding: 5px;
+  z-index: 260;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.slash-command-menu.hidden {
+  display: none !important;
+}
+
+.slash-cmd-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px;
+  border-radius: 5px;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--text-primary);
+  cursor: pointer;
+  gap: 12px;
+}
+
+.slash-cmd-item:hover,
+.slash-cmd-item.selected {
+  background: var(--bg-active);
+  color: var(--accent-purple);
+  font-weight: 700;
+}
+
+.slash-cmd-hint {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-faint);
+}
+
+/* Drag-and-Drop File Tree */
+.tree-row.is-dragging {
+  opacity: 0.45;
+}
+
+.tree-row.drop-target {
+  background: var(--accent-purple-tint) !important;
+  outline: 1.5px dashed var(--accent-purple);
+  color: var(--accent-purple);
+}
+
+.tree-list.drop-target-root {
+  outline: 1.5px dashed var(--accent-purple);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+
+/* Git Diff Preview in History Tab */
+.history-actions-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  flex-wrap: wrap;
+}
+
+.history-diff-btn {
+  padding: 3px 8px;
+  font-size: 11.5px;
+  font-weight: 600;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--text-muted);
+}
+
+.history-diff-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-pure);
+  border-color: var(--accent-purple);
+}
+
+.history-restore-btn {
+  margin-top: 0;
+}
+
+.history-diff-container {
+  margin-top: 6px;
+  background: var(--bg-pitch);
+  border: 1px solid var(--border-strong);
+  border-radius: 5px;
+  padding: 6px;
+  max-height: 220px;
+  overflow: auto;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre;
+}
+
+.history-diff-container.hidden {
+  display: none !important;
+}
+
+.diff-line {
+  padding: 0 4px;
+  border-radius: 2px;
+}
+
+.diff-add {
+  background: rgba(74, 222, 128, 0.14);
+  color: var(--accent-green);
+}
+
+.diff-del {
+  background: rgba(251, 113, 133, 0.16);
+  color: #fb7185;
+}
+
+:root[data-theme="light"] .diff-add {
+  background: rgba(21, 128, 61, 0.12);
+  color: #15803d;
+}
+
+:root[data-theme="light"] .diff-del {
+  background: rgba(190, 18, 60, 0.12);
+  color: #be123c;
+}
+
+.diff-hunk {
+  color: var(--accent-purple);
+  font-weight: 700;
+  margin-top: 2px;
+}
+
+.diff-ctx {
+  color: var(--text-faint);
+}
+
+/* Search Line Number Badge */
+.search-item-line {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--accent-purple);
+  margin-right: 6px;
+  font-weight: 700;
+}
+
+/* Embedded Images (Live Preview & View Mode) */
+.lp-image-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--accent-purple);
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 13px;
+  font-family: var(--font-mono);
+}
+
+.markdown-body .md-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  margin: 0.9em 0;
+}

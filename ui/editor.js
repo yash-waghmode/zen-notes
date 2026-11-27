@@ -7,6 +7,7 @@ class LivePreviewEditor {
     this.onInput = options.onInput || null;
     this.onOpenWikilink = options.onOpenWikilink || null;
     this.getNoteTitles = options.getNoteTitles || (() => []);
+    this.onPasteImage = options.onPasteImage || null;
 
     this._content = '';
     this._lines = [''];
@@ -15,6 +16,7 @@ class LivePreviewEditor {
     this._activeEndLine = -1;
     this._isSyncing = false;
     this._isComposing = false;
+    this._isPointerSelecting = false;
 
     // Lightweight Undo/Redo history
     this._history = [];
@@ -26,6 +28,12 @@ class LivePreviewEditor {
     this._acMatches = [];
     this._acSelectedIndex = 0;
     this._acRange = null; // { line, startCol, endCol }
+
+    // Slash Command Menu state
+    this._slashPopup = null;
+    this._slashMatches = [];
+    this._slashSelectedIndex = 0;
+    this._slashRange = null; // { line, startCol, endCol }
 
     this._initDOM();
     this._initAutocomplete();
@@ -51,6 +59,15 @@ class LivePreviewEditor {
       document.body.appendChild(popup);
     }
     this._acPopup = popup;
+
+    let slashPopup = document.getElementById('slash-command-menu');
+    if (!slashPopup) {
+      slashPopup = document.createElement('div');
+      slashPopup.id = 'slash-command-menu';
+      slashPopup.className = 'slash-command-menu hidden';
+      document.body.appendChild(slashPopup);
+    }
+    this._slashPopup = slashPopup;
   }
 
   get value() {
@@ -65,6 +82,7 @@ class LivePreviewEditor {
     this._activeStartLine = -1;
     this._activeEndLine = -1;
     this._hideAutocomplete();
+    this._hideSlashMenu();
     this._resetHistory(normalized);
     this._renderAllLines();
   }
@@ -104,6 +122,59 @@ class LivePreviewEditor {
     } else {
       this.setSelectionOffsets(start + inserted.length, start + inserted.length);
     }
+    this.el.focus();
+  }
+
+  applyBlockFormat(formatType) {
+    const prefixMap = {
+      h1: '# ',
+      h2: '## ',
+      h3: '### ',
+      bullet: '- ',
+      checklist: '- [ ] ',
+      blockquote: '> ',
+      paragraph: ''
+    };
+    if (!(formatType in prefixMap)) return;
+
+    const { start, end } = this.getSelectionOffsets();
+    const { line: sLine } = this._globalToLineCol(start);
+    const { line: eLine } = this._globalToLineCol(end);
+    const startLine = Math.min(sLine, eLine);
+    const endLine = Math.max(sLine, eLine);
+    const nextPrefix = prefixMap[formatType];
+
+    const updatedLines = [...this._lines];
+    for (let i = startLine; i <= endLine; i++) {
+      const raw = updatedLines[i] ?? '';
+      const stripped = raw.replace(
+        /^[ \t]*(?:#{1,6}\s+|-\s+\[[ xX]\]\s+|[-*+]\s+|\d+\.\s+|>\s?)/,
+        ''
+      );
+      updatedLines[i] = nextPrefix + stripped;
+    }
+
+    const newContent = updatedLines.join('\n');
+    this._content = newContent;
+    this._lines = updatedLines;
+    this._blockStates = this._computeBlockStates(this._lines);
+
+    const selStart = this._lineColToGlobal(startLine, 0);
+    const selEnd = this._lineColToGlobal(endLine, this._lines[endLine].length);
+
+    this._activeStartLine = startLine;
+    this._activeEndLine = endLine;
+
+    this._isSyncing = true;
+    this._renderAllLines();
+    this.setSelectionOffsets(
+      start === end ? selEnd : selStart,
+      selEnd
+    );
+    this._isSyncing = false;
+
+    this._pushHistory(newContent, selEnd, selEnd, true);
+    this._emitInput();
     this.el.focus();
   }
 
@@ -458,7 +529,7 @@ class LivePreviewEditor {
     if (!text) return '';
 
     const tokenRegex =
-      /(`[^`]+`)|(\[\[[^\]]+\]\])|(\*\*\*[^*]+?\*\*\*)|(\*\*[^*]+?\*\*|__[^_]+?__)|(~~[^~]+?~~)|(\*[^*\s][^*]*?\*|\*[^*\s]\*|(?:^|(?<=\s))_[^_\s][^_]*?_(?=\s|$|[.,!?;:]))|((?:^|(?<=\s))#[a-zA-Z0-9_\-]+)/g;
+      /(`[^`]+`)|(!\[[^\]]*\]\([^)]+\))|(\[\[[^\]]+\]\])|(\*\*\*[^*]+?\*\*\*)|(\*\*[^*]+?\*\*|__[^_]+?__)|(~~[^~]+?~~)|(\*[^*\s][^*]*?\*|\*[^*\s]\*|(?:^|(?<=\s))_[^_\s][^_]*?_(?=\s|$|[.,!?;:]))|((?:^|(?<=\s))#[a-zA-Z0-9_\-]+)/g;
 
     let result = '';
     let lastIndex = 0;
@@ -480,6 +551,16 @@ class LivePreviewEditor {
           `<span class="lp-syntax">\`</span>` +
           `</span>`;
       } else if (match[2]) {
+        const imgMatch = full.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
+        const alt = imgMatch ? imgMatch[1] : 'image';
+        const imgPath = imgMatch ? imgMatch[2] : '';
+        result +=
+          `<span class="lp-image-token">` +
+          `<span class="lp-syntax">![${this._escapeHtml(alt)}](</span>` +
+          `<span class="lp-image-badge">🖼 ${this._escapeHtml(alt || imgPath)}</span>` +
+          `<span class="lp-syntax">${this._escapeHtml(imgPath)})</span>` +
+          `</span>`;
+      } else if (match[3]) {
         const inner = full.slice(2, -2);
         const pipeIdx = inner.indexOf('|');
         if (pipeIdx !== -1) {
@@ -499,7 +580,7 @@ class LivePreviewEditor {
             `<span class="lp-syntax">]]</span>` +
             `</span>`;
         }
-      } else if (match[3]) {
+      } else if (match[4]) {
         const inner = full.slice(3, -3);
         result +=
           `<span class="lp-bold lp-italic">` +
@@ -507,7 +588,7 @@ class LivePreviewEditor {
           `${this._renderInlineMarkdown(inner)}` +
           `<span class="lp-syntax">***</span>` +
           `</span>`;
-      } else if (match[4]) {
+      } else if (match[5]) {
         const marker = full.slice(0, 2);
         const inner = full.slice(2, -2);
         result +=
@@ -516,7 +597,7 @@ class LivePreviewEditor {
           `${this._renderInlineMarkdown(inner)}` +
           `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
           `</span>`;
-      } else if (match[5]) {
+      } else if (match[6]) {
         const inner = full.slice(2, -2);
         result +=
           `<span class="lp-strike">` +
@@ -524,7 +605,7 @@ class LivePreviewEditor {
           `${this._renderInlineMarkdown(inner)}` +
           `<span class="lp-syntax">~~</span>` +
           `</span>`;
-      } else if (match[6]) {
+      } else if (match[7]) {
         const marker = full[0];
         const inner = full.slice(1, -1);
         result +=
@@ -533,7 +614,7 @@ class LivePreviewEditor {
           `${this._renderInlineMarkdown(inner)}` +
           `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
           `</span>`;
-      } else if (match[7]) {
+      } else if (match[8]) {
         result += `<span class="lp-tag">${this._escapeHtml(full)}</span>`;
       }
 
@@ -625,16 +706,22 @@ class LivePreviewEditor {
   getSelectionOffsets() {
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0) {
-      return { start: 0, end: 0 };
+      return { start: 0, end: 0, isBackward: false };
     }
     const range = sel.getRangeAt(0);
     if (!this.el.contains(range.startContainer) || !this.el.contains(range.endContainer)) {
-      return { start: 0, end: 0 };
+      return { start: 0, end: 0, isBackward: false };
     }
 
     const start = this._domPointToGlobal(range.startContainer, range.startOffset);
     const end = range.collapsed ? start : this._domPointToGlobal(range.endContainer, range.endOffset);
-    return { start, end };
+    let isBackward = false;
+    if (!range.collapsed && sel.anchorNode && sel.focusNode && this.el.contains(sel.anchorNode) && this.el.contains(sel.focusNode)) {
+      const anchorOff = this._domPointToGlobal(sel.anchorNode, sel.anchorOffset);
+      const focusOff = this._domPointToGlobal(sel.focusNode, sel.focusOffset);
+      isBackward = anchorOff > focusOff;
+    }
+    return { start, end, isBackward };
   }
 
   _domPointToGlobal(node, offset) {
@@ -656,13 +743,18 @@ class LivePreviewEditor {
     return this._lineColToGlobal(lineIndex, col);
   }
 
-  setSelectionOffsets(start, end = start) {
+  setSelectionOffsets(start, end = start, isBackward = false) {
     const sel = window.getSelection();
     if (!sel) return;
 
     const startPt = this._globalToDomPoint(start);
     const endPt = start === end ? startPt : this._globalToDomPoint(end);
     if (!startPt || !endPt) return;
+
+    if (isBackward && start !== end && typeof sel.setBaseAndExtent === 'function') {
+      sel.setBaseAndExtent(endPt.node, endPt.offset, startPt.node, startPt.offset);
+      return;
+    }
 
     const range = document.createRange();
     range.setStart(startPt.node, startPt.offset);
@@ -704,20 +796,20 @@ class LivePreviewEditor {
   // --- Active Line Rule (Only re-renders lines on line-change, NEVER while typing) ---
 
   _updateActiveLinesFromSelection() {
-    if (this._isSyncing || this._isComposing) return;
+    if (this._isSyncing || this._isComposing || this._isPointerSelecting) return;
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0) return;
 
     const range = sel.getRangeAt(0);
-    if (!this.el.contains(range.startContainer)) return;
+    if (!this.el.contains(range.startContainer) || !this.el.contains(range.endContainer)) return;
 
     const startLineEl =
       range.startContainer === this.el
-        ? this.el.children[Math.min(range.startOffset, this.el.children.length - 1)]
+        ? this.el.children[Math.min(range.startOffset, Math.max(0, this.el.children.length - 1))]
         : this._findLineElement(range.startContainer);
     const endLineEl =
       range.endContainer === this.el
-        ? this.el.children[Math.min(range.endOffset, this.el.children.length - 1)]
+        ? this.el.children[Math.min(Math.max(0, range.endOffset - 1), Math.max(0, this.el.children.length - 1))]
         : this._findLineElement(range.endContainer);
 
     if (!startLineEl || !endLineEl) return;
@@ -731,10 +823,11 @@ class LivePreviewEditor {
 
     if (newStart === this._activeStartLine && newEnd === this._activeEndLine) {
       this._checkAutocomplete();
+      this._checkSlashCommand();
       return;
     }
 
-    const { start, end } = this.getSelectionOffsets();
+    const { start, end, isBackward } = this.getSelectionOffsets();
     const prevStart = this._activeStartLine;
     const prevEnd = this._activeEndLine;
 
@@ -759,9 +852,10 @@ class LivePreviewEditor {
       }
     }
 
-    this.setSelectionOffsets(start, end);
+    this.setSelectionOffsets(start, end, isBackward);
     this._isSyncing = false;
     this._checkAutocomplete();
+    this._checkSlashCommand();
   }
 
   _spliceContent(start, end, insertText) {
@@ -784,6 +878,7 @@ class LivePreviewEditor {
     this._pushHistory(newContent, newCursor, newCursor, insertText.includes('\n'));
     this._emitInput();
     this._checkAutocomplete();
+    this._checkSlashCommand();
   }
 
   _handleDomInput() {
@@ -854,6 +949,7 @@ class LivePreviewEditor {
     this._pushHistory(newContent, start, end);
     this._emitInput();
     this._checkAutocomplete();
+    this._checkSlashCommand();
   }
 
   // --- Wikilink Autocomplete ([[) ---
@@ -1011,6 +1107,179 @@ class LivePreviewEditor {
     return Boolean(this._acPopup && !this._acPopup.classList.contains('hidden') && this._acMatches.length > 0);
   }
 
+
+  // --- Slash Commands (/) ---
+
+  _getSlashCommands() {
+    const today = new Date();
+    const dateStr = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, '0')}-${String(today.getDate()).padStart(2, '0')}`;
+    return [
+      { id: 'h1', label: 'Heading 1', hint: '# ', keywords: 'h1 heading 1 title', type: 'prefix', value: '# ' },
+      { id: 'h2', label: 'Heading 2', hint: '## ', keywords: 'h2 heading 2 subtitle', type: 'prefix', value: '## ' },
+      { id: 'h3', label: 'Heading 3', hint: '### ', keywords: 'h3 heading 3', type: 'prefix', value: '### ' },
+      { id: 'bullet', label: 'Bullet List', hint: '- ', keywords: 'bullet list ul', type: 'prefix', value: '- ' },
+      { id: 'checklist', label: 'Checklist', hint: '- [ ] ', keywords: 'todo task checklist checkbox', type: 'prefix', value: '- [ ] ' },
+      {
+        id: 'table',
+        label: '3×3 Table',
+        hint: '| Col |',
+        keywords: 'table grid markdown',
+        type: 'insert',
+        value: '| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n| Cell 1 | Cell 2 | Cell 3 |\n| Cell 4 | Cell 5 | Cell 6 |'
+      },
+      {
+        id: 'code',
+        label: 'Code Block',
+        hint: '```',
+        keywords: 'code block fence',
+        type: 'insert',
+        value: '```\n\n```',
+        cursorBack: 4
+      },
+      {
+        id: 'progress',
+        label: 'Progress Callout',
+        hint: '[!progress]',
+        keywords: 'progress callout tracker',
+        type: 'insert',
+        value: '> [!progress]\n- [x] Completed task\n- [ ] Pending task\n> [!end]'
+      },
+      {
+        id: 'date',
+        label: "Today's Date",
+        hint: dateStr,
+        keywords: 'date today time',
+        type: 'insert',
+        value: dateStr
+      }
+    ];
+  }
+
+  _checkSlashCommand() {
+    if (!this._slashPopup || document.activeElement !== this.el || this._isAutocompleteOpen()) {
+      this._hideSlashMenu();
+      return;
+    }
+
+    const { start, end } = this.getSelectionOffsets();
+    if (start !== end) {
+      this._hideSlashMenu();
+      return;
+    }
+
+    const { line, col } = this._globalToLineCol(start);
+    const lineText = this._lines[line] ?? '';
+    const beforeCursor = lineText.slice(0, col);
+    const match = beforeCursor.match(/(?:^|\s)(\/([^\s/]*))$/);
+    if (!match) {
+      this._hideSlashMenu();
+      return;
+    }
+
+    const fullSlash = match[1];
+    const query = (match[2] || '').toLowerCase();
+    const startCol = col - fullSlash.length;
+
+    const commands = this._getSlashCommands().filter(cmd => {
+      if (!query) return true;
+      return (
+        cmd.label.toLowerCase().includes(query) ||
+        cmd.keywords.includes(query) ||
+        cmd.id.includes(query)
+      );
+    });
+
+    if (commands.length === 0) {
+      this._hideSlashMenu();
+      return;
+    }
+
+    this._slashMatches = commands;
+    this._slashSelectedIndex = Math.min(this._slashSelectedIndex, commands.length - 1);
+    if (this._slashSelectedIndex < 0) this._slashSelectedIndex = 0;
+    this._slashRange = { line, startCol, endCol: col };
+
+    this._renderSlashPopup();
+  }
+
+  _renderSlashPopup() {
+    this._slashPopup.innerHTML = '';
+    this._slashMatches.forEach((cmd, idx) => {
+      const item = document.createElement('div');
+      item.className = `slash-cmd-item ${idx === this._slashSelectedIndex ? 'selected' : ''}`;
+
+      const labelSpan = document.createElement('span');
+      labelSpan.className = 'slash-cmd-label';
+      labelSpan.textContent = cmd.label;
+
+      const hintSpan = document.createElement('span');
+      hintSpan.className = 'slash-cmd-hint';
+      hintSpan.textContent = cmd.hint;
+
+      item.append(labelSpan, hintSpan);
+      item.addEventListener('mousedown', e => {
+        e.preventDefault();
+        this._acceptSlashCommand(cmd);
+      });
+      this._slashPopup.appendChild(item);
+    });
+
+    this._slashPopup.classList.remove('hidden');
+
+    const sel = window.getSelection();
+    let rect = null;
+    if (sel && sel.rangeCount > 0) {
+      const r = sel.getRangeAt(0).cloneRange();
+      r.collapse(true);
+      const rects = r.getClientRects();
+      rect = rects.length > 0 ? rects[0] : r.getBoundingClientRect();
+    }
+    if (!rect || (rect.width === 0 && rect.height === 0 && rect.left === 0 && rect.top === 0)) {
+      const lineEl = this.el.children[this._slashRange.line];
+      if (lineEl) rect = lineEl.getBoundingClientRect();
+    }
+
+    if (rect) {
+      const popupRect = this._slashPopup.getBoundingClientRect();
+      const left = Math.min(Math.max(8, rect.left), window.innerWidth - popupRect.width - 12);
+      let top = rect.bottom + 6;
+      if (top + popupRect.height > window.innerHeight - 12) {
+        top = Math.max(8, rect.top - popupRect.height - 6);
+      }
+      this._slashPopup.style.left = `${left}px`;
+      this._slashPopup.style.top = `${top}px`;
+    }
+  }
+
+  _acceptSlashCommand(cmd) {
+    if (!this._slashRange || !cmd) return;
+    const { line, startCol, endCol } = this._slashRange;
+    const lineStartGlobal = this._lineColToGlobal(line, 0);
+    const replaceStart = lineStartGlobal + startCol;
+    const replaceEnd = lineStartGlobal + endCol;
+
+    this._hideSlashMenu();
+    this._spliceContent(replaceStart, replaceEnd, cmd.value);
+    if (cmd.cursorBack) {
+      const pos = replaceStart + cmd.value.length - cmd.cursorBack;
+      this.setSelectionOffsets(pos, pos);
+    }
+    this.el.focus();
+  }
+
+  _hideSlashMenu() {
+    if (this._slashPopup) {
+      this._slashPopup.classList.add('hidden');
+    }
+    this._slashMatches = [];
+    this._slashSelectedIndex = 0;
+    this._slashRange = null;
+  }
+
+  _isSlashMenuOpen() {
+    return Boolean(this._slashPopup && !this._slashPopup.classList.contains('hidden') && this._slashMatches.length > 0);
+  }
+
   _initEvents() {
     this.el.addEventListener('compositionstart', () => {
       this._isComposing = true;
@@ -1026,6 +1295,36 @@ class LivePreviewEditor {
     });
 
     this.el.addEventListener('keydown', e => {
+      this._isPointerSelecting = false;
+
+      // Slash Command Menu navigation
+      if (this._isSlashMenuOpen()) {
+        if (e.key === 'ArrowDown') {
+          e.preventDefault();
+          this._slashSelectedIndex = (this._slashSelectedIndex + 1) % this._slashMatches.length;
+          this._renderSlashPopup();
+          return;
+        }
+        if (e.key === 'ArrowUp') {
+          e.preventDefault();
+          this._slashSelectedIndex =
+            (this._slashSelectedIndex - 1 + this._slashMatches.length) % this._slashMatches.length;
+          this._renderSlashPopup();
+          return;
+        }
+        if (e.key === 'Enter' || e.key === 'Tab') {
+          e.preventDefault();
+          const chosen = this._slashMatches[this._slashSelectedIndex];
+          if (chosen) this._acceptSlashCommand(chosen);
+          return;
+        }
+        if (e.key === 'Escape') {
+          e.preventDefault();
+          this._hideSlashMenu();
+          return;
+        }
+      }
+
       // Wikilink Autocomplete navigation takes priority when open
       if (this._isAutocompleteOpen()) {
         if (e.key === 'ArrowDown') {
@@ -1080,10 +1379,56 @@ class LivePreviewEditor {
         }
       }
 
-      // Enter: deterministic newline insertion
+      // Enter: smart list & checklist continuation (Shift+Enter inserts plain newline)
       if (e.key === 'Enter') {
         e.preventDefault();
         const { start, end } = this.getSelectionOffsets();
+        if (e.shiftKey) {
+          this._spliceContent(start, end, '\n');
+          return;
+        }
+
+        const { line, col } = this._globalToLineCol(start);
+        const lineText = this._lines[line] ?? '';
+        const lineStartGlobal = this._lineColToGlobal(line, 0);
+
+        // 1. Checklist: - [ ] or - [x]
+        const taskMatch = lineText.match(/^([ \t]*-\s+\[)([ xX])(\]\s+)(.*)$/);
+        if (taskMatch && col >= taskMatch[1].length + taskMatch[2].length + taskMatch[3].length) {
+          const body = taskMatch[4];
+          if (body.trim().length === 0 && start === end) {
+            this._spliceContent(lineStartGlobal, lineStartGlobal + lineText.length, '');
+          } else {
+            this._spliceContent(start, end, `\n${taskMatch[1]} ${taskMatch[3]}`);
+          }
+          return;
+        }
+
+        // 2. Unordered list: -, *, +
+        const ulMatch = lineText.match(/^([ \t]*[-*+]\s+)(.*)$/);
+        if (ulMatch && col >= ulMatch[1].length) {
+          const body = ulMatch[2];
+          if (body.trim().length === 0 && start === end) {
+            this._spliceContent(lineStartGlobal, lineStartGlobal + lineText.length, '');
+          } else {
+            this._spliceContent(start, end, `\n${ulMatch[1]}`);
+          }
+          return;
+        }
+
+        // 3. Ordered list: 1. 2. etc.
+        const olMatch = lineText.match(/^([ \t]*)(\d+)(\.\s+)(.*)$/);
+        if (olMatch && col >= olMatch[1].length + olMatch[2].length + olMatch[3].length) {
+          const nextNum = parseInt(olMatch[2], 10) + 1;
+          const body = olMatch[4];
+          if (body.trim().length === 0 && start === end) {
+            this._spliceContent(lineStartGlobal, lineStartGlobal + lineText.length, '');
+          } else {
+            this._spliceContent(start, end, `\n${olMatch[1]}${nextNum}${olMatch[3]}`);
+          }
+          return;
+        }
+
         this._spliceContent(start, end, '\n');
         return;
       }
@@ -1123,15 +1468,63 @@ class LivePreviewEditor {
       }
     });
 
-    // Plain-text paste only
+    // Exact Markdown Copy & Cut across concealed/multi-line selections
+    this.el.addEventListener('copy', e => {
+      const { start, end } = this.getSelectionOffsets();
+      if (start !== end && e.clipboardData) {
+        e.preventDefault();
+        e.clipboardData.setData('text/plain', this._content.slice(start, end));
+      }
+    });
+
+    this.el.addEventListener('cut', e => {
+      const { start, end } = this.getSelectionOffsets();
+      if (start !== end && e.clipboardData) {
+        e.preventDefault();
+        e.clipboardData.setData('text/plain', this._content.slice(start, end));
+        this._spliceContent(start, end, '');
+      }
+    });
+
+    // Plain-text & Image paste
     this.el.addEventListener('paste', e => {
+      const items = e.clipboardData?.items;
+      if (items) {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          if (item.type && item.type.startsWith('image/')) {
+            const file = item.getAsFile();
+            if (file) {
+              e.preventDefault();
+              const { start, end } = this.getSelectionOffsets();
+              const reader = new FileReader();
+              reader.onload = async () => {
+                const dataUrl = reader.result;
+                let imgSrc = dataUrl;
+                if (this.onPasteImage) {
+                  try {
+                    const saved = await this.onPasteImage(file, dataUrl);
+                    if (saved) imgSrc = saved;
+                  } catch (err) {
+                    console.error('Failed to save pasted image:', err);
+                  }
+                }
+                this._spliceContent(start, end, `![image](${imgSrc})`);
+              };
+              reader.readAsDataURL(file);
+              return;
+            }
+          }
+        }
+      }
+
       e.preventDefault();
       const text = (e.clipboardData?.getData('text/plain') || '').replace(/\r\n/g, '\n');
       const { start, end } = this.getSelectionOffsets();
       this._spliceContent(start, end, text);
     });
 
-    // Click handling: wikilinks & task checkboxes in Live Preview
+    // Click handling & drag-selection guard
     this.el.addEventListener('mousedown', e => {
       const wikilinkEl = e.target.closest('.lp-wikilink');
       if (wikilinkEl) {
@@ -1158,11 +1551,23 @@ class LivePreviewEditor {
           }
         }
       }
+      if (e.button === 0) {
+        this._isPointerSelecting = true;
+      }
     });
 
-    // Active Line Rule via selectionchange
+    window.addEventListener('mouseup', () => {
+      if (this._isPointerSelecting) {
+        this._isPointerSelecting = false;
+        if (document.activeElement === this.el) {
+          this._updateActiveLinesFromSelection();
+        }
+      }
+    });
+
+    // Active Line Rule via selectionchange (deferred while mouse drag is in progress)
     document.addEventListener('selectionchange', () => {
-      if (document.activeElement === this.el) {
+      if (document.activeElement === this.el && !this._isPointerSelecting) {
         this._updateActiveLinesFromSelection();
       }
     });
@@ -1172,6 +1577,7 @@ class LivePreviewEditor {
       setTimeout(() => {
         if (document.activeElement !== this.el) {
           this._hideAutocomplete();
+          this._hideSlashMenu();
         }
       }, 150);
 

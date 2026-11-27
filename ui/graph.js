@@ -151,10 +151,13 @@ class KnowledgeGraph {
     const entries = Object.entries(notesMap);
     const count = Math.max(entries.length, 1);
     const nodeIndex = {};
+    const byRelNoExt = {};
+    const byTitle = {};
 
     this.ctx.font = 'bold 12px sans-serif';
 
-    entries.forEach(([title, note], idx) => {
+    entries.forEach(([noteKey, note], idx) => {
+      const title = note.title || noteKey;
       const angle = (idx / count) * 2 * Math.PI;
       const baseRadius = Math.max(190, count * 34);
       const radiusOffset = baseRadius + (idx % 3) * 40;
@@ -163,7 +166,7 @@ class KnowledgeGraph {
       const color = this.getNodeColor(title, note);
 
       const node = {
-        id: title,
+        id: noteKey,
         title,
         note,
         x: this.width / 2 + Math.cos(angle) * radiusOffset,
@@ -179,24 +182,41 @@ class KnowledgeGraph {
       };
 
       this.nodes.push(node);
-      nodeIndex[title] = node;
-      this.adjacency.set(title, new Set());
+      nodeIndex[noteKey] = node;
+      byRelNoExt[noteKey.replace(/\.md$/i, '').toLowerCase()] = node;
+      if (!byTitle[title.toLowerCase()]) {
+        byTitle[title.toLowerCase()] = node;
+      }
+      this.adjacency.set(noteKey, new Set());
     });
 
+    const resolveTargetNode = target => {
+      if (!target) return null;
+      const t = target.trim();
+      if (nodeIndex[t]) return nodeIndex[t];
+      if (nodeIndex[`${t}.md`]) return nodeIndex[`${t}.md`];
+      const lower = t.replace(/\.md$/i, '').toLowerCase();
+      if (byRelNoExt[lower]) return byRelNoExt[lower];
+      if (byTitle[t.toLowerCase()]) return byTitle[t.toLowerCase()];
+      return null;
+    };
+
     const linkKeys = new Set();
-    for (const [title, note] of entries) {
+    for (const [noteKey, note] of entries) {
       if (!note.outlinks) continue;
+      const srcNode = nodeIndex[noteKey];
       for (const target of note.outlinks) {
-        if (title !== target && nodeIndex[title] && nodeIndex[target]) {
-          const key = `${title}\0${target}`;
+        const tgtNode = resolveTargetNode(target);
+        if (srcNode && tgtNode && srcNode.id !== tgtNode.id) {
+          const key = `${srcNode.id}\0${tgtNode.id}`;
           if (!linkKeys.has(key)) {
             linkKeys.add(key);
             this.links.push({
-              source: nodeIndex[title],
-              target: nodeIndex[target]
+              source: srcNode,
+              target: tgtNode
             });
-            this.adjacency.get(title).add(target);
-            this.adjacency.get(target).add(title);
+            this.adjacency.get(srcNode.id).add(tgtNode.id);
+            this.adjacency.get(tgtNode.id).add(srcNode.id);
           }
         }
       }
@@ -470,7 +490,7 @@ class KnowledgeGraph {
       if (hit) {
         this.draggedNode = hit;
         if (this.onSelectNode) {
-          this.onSelectNode(hit.title, { newTab: e.ctrlKey || e.metaKey || e.button === 1 });
+          this.onSelectNode(hit.id, { newTab: e.ctrlKey || e.metaKey || e.button === 1 });
         }
         return;
       }

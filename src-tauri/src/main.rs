@@ -392,6 +392,254 @@ fn restore_note_version(
 }
 
 #[tauri::command]
+fn get_commit_diff(file_path: String, commit_hash: String) -> Result<String, String> {
+    let clean_hash = commit_hash.trim();
+    if clean_hash.is_empty()
+        || clean_hash.len() > 40
+        || !clean_hash.chars().all(|c| c.is_ascii_hexdigit())
+    {
+        return Err("Invalid commit hash".to_string());
+    }
+
+    let path = Path::new(&file_path);
+    let parent = path
+        .parent()
+        .ok_or_else(|| "Invalid file path".to_string())?;
+    if !parent.exists() {
+        return Err("Parent directory does not exist".to_string());
+    }
+
+    let top_out = run_git(parent, &["rev-parse", "--show-toplevel"])?;
+    if !top_out.status.success() {
+        return Err("Not a git repository".to_string());
+    }
+    let repo_root = PathBuf::from(String::from_utf8_lossy(&top_out.stdout).trim());
+    let norm_root = normalize_path(&repo_root);
+    let norm_file = normalize_path(path);
+    let rel_str = to_slash_rel_path(&norm_root, &norm_file);
+
+    let show_out = run_git(
+        &repo_root,
+        &["show", "--format=", "--patch", clean_hash, "--", &rel_str],
+    )?;
+    if !show_out.status.success() {
+        return Err(format!(
+            "Failed to read commit diff {}: {}",
+            clean_hash,
+            String::from_utf8_lossy(&show_out.stderr)
+        ));
+    }
+
+    Ok(String::from_utf8_lossy(&show_out.stdout).to_string())
+}
+
+#[tauri::command]
+fn move_item(
+    vault_dir: String,
+    src_rel_path: String,
+    dest_folder_rel_path: String,
+    state: State<'_, VaultWatcherState>,
+) -> Result<String, String> {
+    let vault_root = Path::new(&vault_dir);
+    let src_rel = sanitize_existing_rel_path(&src_rel_path)?;
+    let src_path = vault_root.join(&src_rel);
+
+    if !src_path.exists() {
+        return Err(format!("Source item '{}' does not exist", src_rel_path));
+    }
+
+    let norm_root = normalize_path(vault_root);
+    let norm_src = normalize_path(&src_path);
+    if norm_src == norm_root || !norm_src.starts_with(&norm_root) {
+        return Err("Refusing to move item outside vault root".to_string());
+    }
+
+    let trimmed_dest = dest_folder_rel_path.trim();
+    let dest_dir = if trimmed_dest.is_empty() || trimmed_dest == "." || trimmed_dest == "/" {
+        vault_root.to_path_buf()
+    } else {
+        let clean_dest_rel = sanitize_rel_folder_path(trimmed_dest)?;
+        if src_path.is_dir() {
+            let src_slash = to_slash_rel_path(vault_root, &src_path);
+            let dest_slash = clean_dest_rel
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(s) => s.to_str().map(|v| v.to_string()),
+                    _ => None,
+                })
+                .collect::<Vec<String>>()
+                .join("/");
+            if dest_slash == src_slash || dest_slash.starts_with(&format!("{}/", src_slash)) {
+                return Err("Cannot move a folder into itself or one of its subfolders".to_string());
+            }
+        }
+        vault_root.join(&clean_dest_rel)
+    };
+
+    if dest_dir.exists() {
+        let norm_dest_dir = normalize_path(&dest_dir);
+        if src_path.is_dir() && (norm_dest_dir == norm_src || norm_dest_dir.starts_with(&norm_src)) {
+            return Err("Cannot move a folder into itself or one of its subfolders".to_string());
+        }
+        if !dest_dir.is_dir() {
+            return Err("Destination is not a folder".to_string());
+        }
+    } else {
+        fs::create_dir_all(&dest_dir)
+            .map_err(|e| format!("Failed to create destination folder: {}", e))?;
+    }
+
+    let file_name = src_path
+        .file_name()
+        .ok_or_else(|| "Invalid source item name".to_string())?;
+    let dest_path = dest_dir.join(file_name);
+
+    if dest_path == src_path {
+        return Ok(to_slash_rel_path(vault_root, &dest_path));
+    }
+
+    if dest_path.exists() {
+        return Err(format!(
+            "An item named '{}' already exists in destination",
+            file_name.to_string_lossy()
+        ));
+    }
+
+    mark_internal_write(&state.recent_internal_writes, &src_path);
+    mark_internal_write(&state.recent_internal_writes, &dest_path);
+    fs::rename(&src_path, &dest_path)
+        .map_err(|e| format!("Failed to move item: {}", e))?;
+
+    Ok(to_slash_rel_path(vault_root, &dest_path))
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let raw = input
+        .split_once(',')
+        .map(|(_, b)| b)
+        .unwrap_or(input);
+    let mut out = Vec::with_capacity(raw.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+
+    for b in raw.bytes() {
+        if b.is_ascii_whitespace() || b == b'=' {
+            continue;
+        }
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return Err("Invalid base64 character in image data".to_string()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+#[tauri::command]
+fn save_image_asset(
+    vault_dir: String,
+    filename: String,
+    base64_data: String,
+    state: State<'_, VaultWatcherState>,
+) -> Result<String, String> {
+    let vault_root = Path::new(&vault_dir);
+    let assets_dir = vault_root.join("assets");
+    fs::create_dir_all(&assets_dir)
+        .map_err(|e| format!("Failed to create assets directory: {}", e))?;
+
+    let raw_name = Path::new(filename.trim())
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pasted-image.png");
+
+    let (raw_stem, raw_ext) = match raw_name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, e),
+        _ => (raw_name, "png"),
+    };
+    let safe_stem = sanitize_filename(raw_stem);
+    let safe_ext: String = raw_ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let ext = if safe_ext.is_empty() { "png" } else { &safe_ext };
+
+    let mut candidate = format!("{}.{}", safe_stem, ext);
+    let mut dest_path = assets_dir.join(&candidate);
+    let mut counter = 2;
+    while dest_path.exists() {
+        candidate = format!("{}-{}.{}", safe_stem, counter, ext);
+        dest_path = assets_dir.join(&candidate);
+        counter += 1;
+    }
+
+    let bytes = decode_base64(&base64_data)?;
+    mark_internal_write(&state.recent_internal_writes, &dest_path);
+    fs::write(&dest_path, &bytes)
+        .map_err(|e| format!("Failed to save image asset: {}", e))?;
+
+    Ok(format!("assets/{}", candidate))
+}
+
+#[tauri::command]
+fn read_image_asset(vault_dir: String, rel_path: String) -> Result<String, String> {
+    let vault_root = Path::new(&vault_dir);
+    let clean_rel = sanitize_existing_rel_path(&rel_path)?;
+    let target_path = vault_root.join(&clean_rel);
+    if !target_path.exists() || !target_path.is_file() {
+        return Err(format!("Asset '{}' not found", rel_path));
+    }
+
+    let norm_root = normalize_path(vault_root);
+    let norm_target = normalize_path(&target_path);
+    if !norm_target.starts_with(&norm_root) {
+        return Err("Refusing to read asset outside vault root".to_string());
+    }
+
+    let bytes = fs::read(&target_path)
+        .map_err(|e| format!("Failed to read asset '{}': {}", rel_path, e))?;
+    let ext = target_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "bmp" => "image/bmp",
+        _ => "image/png",
+    };
+
+    Ok(format!("data:{};base64,{}", mime, encode_base64(&bytes)))
+}
+
+#[tauri::command]
 fn get_default_vault_dir() -> Result<String, String> {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
@@ -945,7 +1193,11 @@ fn main() {
             init_git_repo,
             git_snapshot,
             get_note_history,
-            restore_note_version
+            restore_note_version,
+            get_commit_diff,
+            move_item,
+            save_image_asset,
+            read_image_asset
         ])
         .run(tauri::generate_context!())
         .expect("error while running zen-notes");
