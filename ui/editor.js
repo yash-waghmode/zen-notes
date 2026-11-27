@@ -6,6 +6,7 @@ class LivePreviewEditor {
     this.el = containerEl;
     this.onInput = options.onInput || null;
     this.onOpenWikilink = options.onOpenWikilink || null;
+    this.onOpenExternalLink = options.onOpenExternalLink || null;
     this.getNoteTitles = options.getNoteTitles || (() => []);
     this.onPasteImage = options.onPasteImage || null;
     this.resolveAssetSrc = options.resolveAssetSrc || null;
@@ -567,7 +568,7 @@ class LivePreviewEditor {
     if (!text) return '';
 
     const tokenRegex =
-      /(`[^`]+`)|(!\[[^\]]*\]\([^)]+\))|(\[\[[^\]]+\]\])|(\*\*\*[^*]+?\*\*\*)|(\*\*[^*]+?\*\*|__[^_]+?__)|(~~[^~]+?~~)|(\*[^*\s][^*]*?\*|\*[^*\s]\*|(?:^|(?<=\s))_[^_\s][^_]*?_(?=\s|$|[.,!?;:]))|((?:^|(?<=\s))#[a-zA-Z0-9_\-]+)/g;
+      /(`[^`]+`)|(!\[[^\]]*\]\([^)]+\))|(\[[^\]\n]+\]\((?:[^()\s\n]+|\([^()\s\n]*\))+\))|(\[\[[^\]]+\]\])|(\*\*\*[^*]+?\*\*\*)|(\*\*[^*]+?\*\*|__[^_]+?__)|(~~[^~]+?~~)|(\*[^*\s][^*]*?\*|\*[^*\s]\*|(?:^|(?<=\s))_[^_\s][^_]*?_(?=\s|$|[.,!?;:]))|((?:^|(?<=\s))#[a-zA-Z0-9_\-]+)/g;
 
     let result = '';
     let lastIndex = 0;
@@ -599,11 +600,25 @@ class LivePreviewEditor {
         result +=
           `<span class="lp-image-token">` +
           `<span class="lp-syntax">![${this._escapeHtml(alt)}](</span>` +
-          `<span class="lp-image-badge">🖼 ${this._escapeHtml(alt || imgPath)}</span>` +
+          `<span class="lp-image-badge"><svg class="lp-inline-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="m21 15-5-5L5 21"/></svg> ${this._escapeHtml(alt || imgPath)}</span>` +
           `${thumbHtml}` +
           `<span class="lp-syntax">${this._escapeHtml(imgPath)})</span>` +
           `</span>`;
       } else if (match[3]) {
+        const linkMatch = full.match(/^\[([^\]]+)\]\((.+)\)$/);
+        const label = linkMatch ? linkMatch[1] : full;
+        const url = linkMatch ? linkMatch[2].trim() : '';
+        if (/^https?:\/\//i.test(url)) {
+          result +=
+            `<span class="lp-link" data-href="${this._escapeAttr(url)}" title="${this._escapeAttr(url)}">` +
+            `<span class="lp-syntax">[</span>` +
+            `<span class="lp-link-text">${this._escapeHtml(label)}</span>` +
+            `<span class="lp-syntax">](${this._escapeHtml(url)})</span>` +
+            `</span>`;
+        } else {
+          result += this._escapeHtml(full);
+        }
+      } else if (match[4]) {
         const inner = full.slice(2, -2);
         const pipeIdx = inner.indexOf('|');
         if (pipeIdx !== -1) {
@@ -623,7 +638,7 @@ class LivePreviewEditor {
             `<span class="lp-syntax">]]</span>` +
             `</span>`;
         }
-      } else if (match[4]) {
+      } else if (match[5]) {
         const inner = full.slice(3, -3);
         result +=
           `<span class="lp-bold lp-italic">` +
@@ -631,7 +646,7 @@ class LivePreviewEditor {
           `${this._renderInlineMarkdown(inner)}` +
           `<span class="lp-syntax">***</span>` +
           `</span>`;
-      } else if (match[5]) {
+      } else if (match[6]) {
         const marker = full.slice(0, 2);
         const inner = full.slice(2, -2);
         result +=
@@ -640,7 +655,7 @@ class LivePreviewEditor {
           `${this._renderInlineMarkdown(inner)}` +
           `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
           `</span>`;
-      } else if (match[6]) {
+      } else if (match[7]) {
         const inner = full.slice(2, -2);
         result +=
           `<span class="lp-strike">` +
@@ -648,7 +663,7 @@ class LivePreviewEditor {
           `${this._renderInlineMarkdown(inner)}` +
           `<span class="lp-syntax">~~</span>` +
           `</span>`;
-      } else if (match[7]) {
+      } else if (match[8]) {
         const marker = full[0];
         const inner = full.slice(1, -1);
         result +=
@@ -657,7 +672,7 @@ class LivePreviewEditor {
           `${this._renderInlineMarkdown(inner)}` +
           `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
           `</span>`;
-      } else if (match[8]) {
+      } else if (match[9]) {
         result += `<span class="lp-tag">${this._escapeHtml(full)}</span>`;
       }
 
@@ -1758,6 +1773,20 @@ class LivePreviewEditor {
           const target = wikilinkEl.dataset.target;
           if (target && this.onOpenWikilink) {
             this.onOpenWikilink(target, { newTab: e.ctrlKey || e.metaKey || e.button === 1 });
+          }
+          return;
+        }
+      }
+
+      const linkEl = e.target.closest('.lp-link');
+      if (linkEl) {
+        const lineEl = this._findLineElement(linkEl);
+        const isLineActive = lineEl && lineEl.classList.contains('lp-line-active');
+        if (!isLineActive || e.ctrlKey || e.metaKey || e.button === 1) {
+          e.preventDefault();
+          const href = linkEl.dataset.href;
+          if (href && this.onOpenExternalLink) {
+            this.onOpenExternalLink(href);
           }
           return;
         }

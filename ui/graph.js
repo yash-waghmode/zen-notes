@@ -30,7 +30,9 @@ class KnowledgeGraph {
     this.localMode = false;
     this.centerNodeId = null;
     this.repelStrength = 1.0;
-    this.linkDistance = 185;
+    this.linkDistance = 160;
+    this.centerForce = 1.0;
+    this.textFadeThreshold = 0.55;
     this.alpha = 0;
     this._rafId = null;
 
@@ -154,6 +156,11 @@ class KnowledgeGraph {
   }
 
   setData(notesMap) {
+    const prevPos = new Map();
+    for (const n of this.nodes) {
+      prevPos.set(n.id, { x: n.x, y: n.y, vx: n.vx, vy: n.vy });
+    }
+
     this.nodes = [];
     this.links = [];
     this.adjacency = new Map();
@@ -166,30 +173,29 @@ class KnowledgeGraph {
     const byRelNoExt = {};
     const byTitle = {};
 
-    this.ctx.font = 'bold 12px sans-serif';
+    this.ctx.font = '600 12px sans-serif';
 
     entries.forEach(([noteKey, note], idx) => {
       const title = note.title || noteKey;
       const angle = (idx / count) * 2 * Math.PI;
-      const baseRadius = Math.max(190, count * 34);
-      const radiusOffset = baseRadius + (idx % 3) * 40;
+      const baseRadius = Math.max(120, Math.sqrt(count) * 42);
+      const radiusOffset = baseRadius + (idx % 3) * 24;
       const degree = (note.backlinks ? note.backlinks.length : 0) + (note.outlinks ? note.outlinks.length : 0);
-      const nodeRadius = 6.5 + Math.min(degree * 1.6, 13);
+      const nodeRadius = 5.5 + Math.min(degree * 1.4, 12);
       const labelWidth = this.ctx.measureText(title).width;
       const color = this.getNodeColor(title, note);
+      const prev = prevPos.get(noteKey);
 
       const node = {
         id: noteKey,
         title,
         note,
-        x: this.width / 2 + Math.cos(angle) * radiusOffset,
-        y: this.height / 2 + Math.sin(angle) * radiusOffset,
-        vx: 0,
-        vy: 0,
+        x: prev ? prev.x : this.width / 2 + Math.cos(angle) * radiusOffset,
+        y: prev ? prev.y : this.height / 2 + Math.sin(angle) * radiusOffset,
+        vx: prev ? prev.vx : 0,
+        vy: prev ? prev.vy : 0,
         radius: nodeRadius,
         labelWidth,
-        halfW: Math.max(nodeRadius + 14, labelWidth / 2 + 18),
-        halfH: nodeRadius + 24,
         color,
         glowColor: this.hexToRgba(color, 0.2)
       };
@@ -242,8 +248,13 @@ class KnowledgeGraph {
       }
     }
 
-    this.alpha = 1.0;
-    this.simulate(40);
+    if (prevPos.size > 0) {
+      this.alpha = 0.35;
+      this.simulate(4);
+    } else {
+      this.alpha = 1.0;
+      this.simulate(45);
+    }
     this.startAnimation();
   }
 
@@ -270,10 +281,16 @@ class KnowledgeGraph {
     }
   }
 
-  setPhysicsParams({ repelStrength, linkDistance } = {}) {
+  setPhysicsParams({ repelStrength, linkDistance, centerForce, textFadeThreshold } = {}) {
     if (typeof repelStrength === 'number') this.repelStrength = repelStrength;
     if (typeof linkDistance === 'number') this.linkDistance = linkDistance;
-    this.reheat(0.6);
+    if (typeof centerForce === 'number') this.centerForce = centerForce;
+    if (typeof textFadeThreshold === 'number') {
+      this.textFadeThreshold = textFadeThreshold;
+      this.render();
+      return;
+    }
+    this.reheat(0.55);
   }
 
   reheat(alpha = 0.6) {
@@ -284,9 +301,9 @@ class KnowledgeGraph {
   startAnimation() {
     if (this._rafId) return;
     const tick = () => {
-      if (this.alpha > 0.015 || this.draggedNode) {
+      if (this.alpha > 0.008 || this.draggedNode) {
         this.simulate(1, this.draggedNode);
-        this.alpha *= 0.965;
+        this.alpha *= 0.982;
         this._rafId = requestAnimationFrame(tick);
       } else {
         this.alpha = 0;
@@ -309,14 +326,15 @@ class KnowledgeGraph {
     if (visible.length === 0) return;
     let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
     for (const n of visible) {
-      minX = Math.min(minX, n.x - n.halfW);
-      maxX = Math.max(maxX, n.x + n.halfW);
-      minY = Math.min(minY, n.y - n.halfH);
-      maxY = Math.max(maxY, n.y + n.halfH);
+      const pad = n.radius + 24;
+      minX = Math.min(minX, n.x - pad);
+      maxX = Math.max(maxX, n.x + pad);
+      minY = Math.min(minY, n.y - pad);
+      maxY = Math.max(maxY, n.y + pad);
     }
     const bw = Math.max(100, maxX - minX);
     const bh = Math.max(100, maxY - minY);
-    const scale = Math.min(Math.max(Math.min((this.width - 80) / bw, (this.height - 80) / bh), 0.35), 1.6);
+    const scale = Math.min(Math.max(Math.min((this.width - 80) / bw, (this.height - 80) / bh), 0.15), 2.0);
     this.zoom = scale;
     this.panX = this.width / 2 - ((minX + maxX) / 2) * scale;
     this.panY = this.height / 2 - ((minY + maxY) / 2) * scale;
@@ -334,57 +352,45 @@ class KnowledgeGraph {
     return adj && adj.size > 0;
   }
 
-  // Strict AABB collision avoidance so node label texts NEVER overlap or collide
-  resolveLabelCollisions(pinnedNode = null, iterations = 28) {
-    const paddingX = 12;
-    const paddingY = 10;
-    for (let iter = 0; iter < iterations; iter++) {
-      let moved = false;
-      for (let i = 0; i < this.nodes.length; i++) {
-        for (let j = i + 1; j < this.nodes.length; j++) {
-          const a = this.nodes[i];
-          const b = this.nodes[j];
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-
-          const minW = a.halfW + b.halfW + paddingX;
-          const minH = a.halfH + b.halfH + paddingY;
-          const overlapX = minW - Math.abs(dx);
-          const overlapY = minH - Math.abs(dy);
-
-          if (overlapX > 0 && overlapY > 0) {
-            moved = true;
-            let pushX = 0;
-            let pushY = 0;
-
-            if (overlapX < overlapY) {
-              const signX = dx === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dx);
-              pushX = signX * (overlapX + 0.5);
-            } else {
-              const signY = dy === 0 ? (j % 2 === 0 ? 1 : -1) : Math.sign(dy);
-              pushY = signY * (overlapY + 0.5);
-            }
-
-            if (a === pinnedNode) {
-              b.x += pushX;
-              b.y += pushY;
-            } else if (b === pinnedNode) {
-              a.x -= pushX;
-              a.y -= pushY;
-            } else {
-              a.x -= pushX * 0.5;
-              a.y -= pushY * 0.5;
-              b.x += pushX * 0.5;
-              b.y += pushY * 0.5;
-            }
+  resolveNodeCollisions(pinnedNode = null) {
+    const padding = 6;
+    for (let i = 0; i < this.nodes.length; i++) {
+      for (let j = i + 1; j < this.nodes.length; j++) {
+        const a = this.nodes[i];
+        const b = this.nodes[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let dist = Math.hypot(dx, dy);
+        const minDist = a.radius + b.radius + padding;
+        if (dist < minDist) {
+          if (dist < 0.01) {
+            dx = i % 2 === 0 ? 1 : -1;
+            dy = j % 2 === 0 ? 1 : -1;
+            dist = Math.hypot(dx, dy);
+          }
+          const overlap = minDist - dist;
+          const ux = dx / dist;
+          const uy = dy / dist;
+          if (a === pinnedNode) {
+            b.x += ux * overlap;
+            b.y += uy * overlap;
+          } else if (b === pinnedNode) {
+            a.x -= ux * overlap;
+            a.y -= uy * overlap;
+          } else {
+            a.x -= ux * overlap * 0.5;
+            a.y -= uy * overlap * 0.5;
+            b.x += ux * overlap * 0.5;
+            b.y += uy * overlap * 0.5;
           }
         }
       }
-      if (!moved) break;
     }
   }
 
   simulate(steps = 1, pinnedNode = null) {
+    const repulsionRange = 260;
+    const centerPull = 0.004 * this.centerForce;
     for (let s = 0; s < steps; s++) {
       for (let i = 0; i < this.nodes.length; i++) {
         for (let j = i + 1; j < this.nodes.length; j++) {
@@ -392,10 +398,9 @@ class KnowledgeGraph {
           const b = this.nodes[j];
           const dx = b.x - a.x;
           const dy = b.y - a.y;
-          const dist = Math.sqrt(dx * dx + dy * dy) || 1;
-          const repulsionRange = Math.max(380, a.halfW + b.halfW + 140);
+          const dist = Math.hypot(dx, dy) || 1;
           if (dist < repulsionRange) {
-            const force = ((repulsionRange - dist) / dist) * 0.085 * this.repelStrength;
+            const force = ((repulsionRange - dist) / dist) * 0.065 * this.repelStrength;
             a.vx -= dx * force;
             a.vy -= dy * force;
             b.vx += dx * force;
@@ -407,9 +412,9 @@ class KnowledgeGraph {
       for (const link of this.links) {
         const dx = link.target.x - link.source.x;
         const dy = link.target.y - link.source.y;
-        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+        const dist = Math.hypot(dx, dy) || 1;
         const restLength = this.linkDistance;
-        const force = (dist - restLength) * 0.024;
+        const force = (dist - restLength) * 0.028;
         link.source.vx += (dx / dist) * force;
         link.source.vy += (dy / dist) * force;
         link.target.vx -= (dx / dist) * force;
@@ -424,16 +429,16 @@ class KnowledgeGraph {
           node.vy = 0;
           continue;
         }
-        node.vx += (cx - node.x) * 0.004;
-        node.vy += (cy - node.y) * 0.004;
-        node.vx *= 0.82;
-        node.vy *= 0.82;
+        node.vx += (cx - node.x) * centerPull;
+        node.vy += (cy - node.y) * centerPull;
+        node.vx *= 0.86;
+        node.vy *= 0.86;
         node.x += node.vx;
         node.y += node.vy;
       }
+      this.resolveNodeCollisions(pinnedNode);
     }
 
-    this.resolveLabelCollisions(pinnedNode, 28);
     this.render();
   }
 
@@ -556,14 +561,24 @@ class KnowledgeGraph {
         this.ctx.stroke();
       }
 
-      const showLabel = this.zoom >= 0.55 || isHovered || isNeighbor || (hasSearch && isSearchMatch);
-      if (showLabel) {
-        // Label pill background for crisp readability
-        const labelY = node.y + node.radius + 16;
-      const pad = 4;
-      const pillW = node.labelWidth + pad * 2;
-      this.ctx.fillStyle = theme.labelBg;
-      this.ctx.fillRect(node.x - pillW / 2, labelY - 11, pillW, 15);
+      let labelAlpha = 0;
+      if (isHovered || isNeighbor || (hasSearch && isSearchMatch)) {
+        labelAlpha = 1;
+      } else {
+        const fadeStart = this.textFadeThreshold - 0.2;
+        const fadeEnd = this.textFadeThreshold + 0.25;
+        labelAlpha = Math.max(0, Math.min(1, (this.zoom - fadeStart) / Math.max(0.05, fadeEnd - fadeStart)));
+        if (hovered || (hasSearch && !isSearchMatch)) {
+          labelAlpha *= 0.18;
+        }
+      }
+      if (labelAlpha > 0.02) {
+        const labelY = node.y + node.radius + 15;
+        const pad = 4;
+        const pillW = node.labelWidth + pad * 2;
+        this.ctx.globalAlpha = alpha * labelAlpha;
+        this.ctx.fillStyle = theme.labelBg;
+        this.ctx.fillRect(node.x - pillW / 2, labelY - 11, pillW, 15);
 
         this.ctx.fillStyle = theme.labelColor;
         this.ctx.fillText(node.title, node.x, labelY);
@@ -618,7 +633,7 @@ class KnowledgeGraph {
         const rect = this.canvas.getBoundingClientRect();
         this.draggedNode.x = (e.clientX - rect.left - this.panX) / this.zoom;
         this.draggedNode.y = (e.clientY - rect.top - this.panY) / this.zoom;
-        this.reheat(0.25);
+        this.reheat(0.32);
         return;
       }
 
@@ -666,10 +681,18 @@ class KnowledgeGraph {
 
     this.canvas.addEventListener('wheel', e => {
       e.preventDefault();
-      const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
-      this.zoom = Math.min(Math.max(this.zoom * zoomFactor, 0.35), 2.8);
+      const rect = this.canvas.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      const mouseY = e.clientY - rect.top;
+      const worldX = (mouseX - this.panX) / this.zoom;
+      const worldY = (mouseY - this.panY) / this.zoom;
+      const zoomFactor = e.deltaY < 0 ? 1.12 : 0.89;
+      const nextZoom = Math.min(Math.max(this.zoom * zoomFactor, 0.15), 4.5);
+      this.zoom = nextZoom;
+      this.panX = mouseX - worldX * nextZoom;
+      this.panY = mouseY - worldY * nextZoom;
       this.render();
-    });
+    }, { passive: false });
   }
 }
 

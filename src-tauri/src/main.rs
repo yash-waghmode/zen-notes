@@ -50,6 +50,58 @@ fn normalize_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn ensure_within_vault(vault_dir: &str, target_path: &str) -> Result<PathBuf, String> {
+    let vault_root = fs::canonicalize(Path::new(vault_dir))
+        .map_err(|e| format!("Invalid vault directory '{}': {}", vault_dir, e))?;
+    let raw_target = Path::new(target_path);
+
+    if raw_target
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("Path traversal ('..') is not allowed outside the vault".to_string());
+    }
+
+    let candidate = if raw_target.is_absolute() {
+        raw_target.to_path_buf()
+    } else {
+        vault_root.join(raw_target)
+    };
+
+    if candidate.exists() {
+        let canon = fs::canonicalize(&candidate)
+            .map_err(|e| format!("Failed to resolve path '{}': {}", target_path, e))?;
+        if !canon.starts_with(&vault_root) {
+            return Err("Access denied: path is outside the active vault".to_string());
+        }
+        return Ok(canon);
+    }
+
+    let mut suffix_parts: Vec<std::ffi::OsString> = Vec::new();
+    let mut ancestor = candidate.as_path();
+    while !ancestor.exists() {
+        let name = ancestor
+            .file_name()
+            .ok_or_else(|| format!("Invalid target path '{}'", target_path))?;
+        suffix_parts.push(name.to_os_string());
+        ancestor = ancestor
+            .parent()
+            .ok_or_else(|| format!("Invalid target path '{}'", target_path))?;
+    }
+
+    let canon_ancestor = fs::canonicalize(ancestor)
+        .map_err(|e| format!("Failed to resolve ancestor for '{}': {}", target_path, e))?;
+    if !canon_ancestor.starts_with(&vault_root) {
+        return Err("Access denied: path is outside the active vault".to_string());
+    }
+
+    let mut resolved = canon_ancestor;
+    for part in suffix_parts.into_iter().rev() {
+        resolved.push(part);
+    }
+    Ok(resolved)
+}
+
 fn mark_internal_write(writes: &Arc<Mutex<HashMap<PathBuf, Instant>>>, path: &Path) {
     let norm = normalize_path(path);
     if let Ok(mut map) = writes.lock() {
@@ -763,25 +815,29 @@ fn list_vault_folders(vault_dir: String) -> Vec<String> {
 }
 
 #[tauri::command]
-fn read_note(file_path: String) -> Result<String, String> {
-    fs::read_to_string(&file_path).map_err(|e| format!("Failed to read note '{}': {}", file_path, e))
+fn read_note(vault_dir: String, file_path: String) -> Result<String, String> {
+    let safe_path = ensure_within_vault(&vault_dir, &file_path)?;
+    fs::read_to_string(&safe_path)
+        .map_err(|e| format!("Failed to read note '{}': {}", file_path, e))
 }
 
 #[tauri::command]
 fn save_note(
+    vault_dir: String,
     file_path: String,
     content: String,
     state: State<'_, VaultWatcherState>,
 ) -> Result<(), String> {
-    let path = Path::new(&file_path);
-    if let Some(parent) = path.parent() {
+    let safe_path = ensure_within_vault(&vault_dir, &file_path)?;
+    if let Some(parent) = safe_path.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)
                 .map_err(|e| format!("Failed to create directory: {}", e))?;
         }
     }
-    mark_internal_write(&state.recent_internal_writes, path);
-    fs::write(path, content).map_err(|e| format!("Failed to save note '{}': {}", file_path, e))
+    mark_internal_write(&state.recent_internal_writes, &safe_path);
+    fs::write(&safe_path, content)
+        .map_err(|e| format!("Failed to save note '{}': {}", file_path, e))
 }
 
 #[tauri::command]
@@ -841,15 +897,19 @@ fn rename_note(
     new_title: String,
     state: State<'_, VaultWatcherState>,
 ) -> Result<NoteMetadata, String> {
-    let vault_root = Path::new(&vault_dir);
-    let old_path = PathBuf::from(&old_file_path);
+    let vault_root = fs::canonicalize(Path::new(&vault_dir))
+        .map_err(|e| format!("Invalid vault directory '{}': {}", vault_dir, e))?;
+    let old_path = ensure_within_vault(&vault_dir, &old_file_path)?;
     if !old_path.exists() {
         return Err(format!("Source note '{}' does not exist", old_file_path));
     }
 
     let safe_title = sanitize_filename(&new_title);
-    let parent_dir = old_path.parent().unwrap_or(vault_root);
-    let new_path = parent_dir.join(format!("{}.md", safe_title));
+    let parent_dir = old_path.parent().unwrap_or(&vault_root);
+    let new_path = ensure_within_vault(
+        &vault_dir,
+        &parent_dir.join(format!("{}.md", safe_title)).to_string_lossy(),
+    )?;
 
     if new_path != old_path {
         if new_path.exists() {
@@ -868,10 +928,10 @@ fn rename_note(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let rel_path = to_slash_rel_path(vault_root, &new_path);
+    let rel_path = to_slash_rel_path(&vault_root, &new_path);
     let folder = new_path
         .parent()
-        .map(|p| to_slash_rel_path(vault_root, p))
+        .map(|p| to_slash_rel_path(&vault_root, p))
         .unwrap_or_default();
 
     Ok(NoteMetadata {
@@ -1173,6 +1233,46 @@ fn watch_vault(
 }
 
 #[tauri::command]
+fn check_git_available() -> bool {
+    std::process::Command::new("git")
+        .arg("--version")
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http:// and https:// URLs are allowed".to_string());
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return Err("Invalid control characters in URL".to_string());
+    }
+
+    #[cfg(target_os = "linux")]
+    std::process::Command::new("xdg-open")
+        .arg(trimmed)
+        .spawn()
+        .map_err(|e| format!("Failed to open URL: {}", e))?;
+
+    #[cfg(target_os = "macos")]
+    std::process::Command::new("open")
+        .arg(trimmed)
+        .spawn()
+        .map_err(|e| format!("Failed to open URL: {}", e))?;
+
+    #[cfg(target_os = "windows")]
+    std::process::Command::new("cmd")
+        .args(["/C", "start", "", trimmed])
+        .spawn()
+        .map_err(|e| format!("Failed to open URL: {}", e))?;
+
+    Ok(())
+}
+
+#[tauri::command]
 fn export_html_file(file_path: String, content: String) -> Result<(), String> {
     fs::write(&file_path, content)
         .map_err(|e| format!("Failed to export HTML '{}': {}", file_path, e))
@@ -1204,7 +1304,9 @@ fn main() {
             move_item,
             save_image_asset,
             read_image_asset,
-            export_html_file
+            export_html_file,
+            open_external_url,
+            check_git_available
         ])
         .run(tauri::generate_context!())
         .expect("error while running zen-notes");

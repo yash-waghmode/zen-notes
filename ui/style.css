@@ -803,11 +803,35 @@ button:hover {
   background-color: var(--accent-purple-tint);
 }
 
+/* External Markdown Links [label](url) */
+.md-link,
+.lp-link {
+  color: var(--text-pure);
+  text-decoration: underline;
+  text-decoration-color: var(--border-strong);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  cursor: pointer;
+  border-radius: 3px;
+}
+
+.md-link:hover,
+.lp-link:hover {
+  text-decoration-color: var(--text-pure);
+  background-color: var(--bg-elevated);
+}
+
+.lp-line-active .lp-link {
+  cursor: text;
+}
+
 /* Graph View Panel */
-#graph-view-panel {
+#graph-view-panel,
+#split-graph-view-panel {
   display: flex;
   flex-direction: column;
   background: var(--bg-pitch);
+  overflow: hidden;
 }
 
 .graph-toolbar {
@@ -826,14 +850,18 @@ button:hover {
   font-size: 13.5px;
 }
 
-#graph-canvas {
+#graph-canvas,
+#split-graph-canvas {
+  display: block;
   flex: 1;
   width: 100%;
+  min-height: 0;
   height: calc(100% - 40px);
   cursor: grab;
 }
 
-#graph-canvas:active {
+#graph-canvas:active,
+#split-graph-canvas:active {
   cursor: grabbing;
 }
 
@@ -1809,6 +1837,10 @@ button:hover {
   margin-bottom: 0.3em;
 }
 
+.markdown-body .md-ol-list {
+  list-style-type: decimal;
+}
+
 .markdown-body .md-blockquote {
   border-left: 3px solid var(--accent-purple);
   padding: 4px 14px;
@@ -2550,5 +2582,177 @@ mark.find-highlight.current {
     break-inside: avoid;
     border-color: #d1d5db !important;
     background: #f9fafb !important;
+  }
+}
+
+/* =========================================================================
+   v1.0 Minimal Monochrome Polish, Graph Popover, Responsive & Toast
+   ========================================================================= */
+
+.btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.pill-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+}
+
+.lp-inline-icon {
+  vertical-align: -2px;
+  margin-right: 2px;
+}
+
+.cmd-badge {
+  display: inline-block;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  padding: 1px 5px;
+  margin-right: 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border-strong);
+  color: var(--text-muted);
+}
+
+/* Crisp Minimal Monochrome focus-visible */
+button:focus-visible,
+input:focus-visible,
+select:focus-visible {
+  outline: 1px solid var(--border-strong);
+  outline-offset: 1px;
+}
+
+.toolbar-icon-btn:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+/* Compact Graph Toolbar & Floating Settings Popover */
+.graph-toolbar {
+  gap: 8px;
+  min-height: 40px;
+  flex-shrink: 0;
+}
+
+.graph-toolbar-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.graph-search-input {
+  width: 140px;
+  min-width: 90px;
+  padding: 4px 8px;
+  font-size: 12px;
+}
+
+.graph-settings-popover {
+  position: absolute;
+  top: 46px;
+  right: 12px;
+  width: 248px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 10px 12px;
+  z-index: 40;
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.graph-settings-popover.hidden {
+  display: none;
+}
+
+.graph-popover-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.graph-popover-section + .graph-popover-section {
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 9px;
+}
+
+.graph-check-label {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12px;
+  color: var(--text-normal);
+  cursor: pointer;
+}
+
+.graph-slider-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.graph-slider-row input[type="range"] {
+  width: 116px;
+  accent-color: var(--text-pure);
+}
+
+/* Muted Git Status & Quota Toast */
+.status-git.muted {
+  color: var(--text-faint);
+  opacity: 0.75;
+}
+
+.zen-toast {
+  position: fixed;
+  bottom: 34px;
+  right: 16px;
+  max-width: 380px;
+  background: var(--bg-surface);
+  color: var(--text-pure);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 9px 13px;
+  font-size: 12.5px;
+  line-height: 1.4;
+  z-index: 2000;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+}
+
+.zen-toast.hidden {
+  display: none;
+}
+
+/* 1366x768 & Narrow Window Polish */
+@media (max-width: 1366px) {
+  .markdown-body,
+  .lp-editor {
+    padding-left: 28px;
+    padding-right: 28px;
+  }
+  .note-header {
+    padding-left: 28px;
+    padding-right: 28px;
+  }
+}
+
+@media (max-width: 1080px) {
+  .graph-title {
+    display: none;
+  }
+  .graph-search-input {
+    width: 110px;
   }
 }

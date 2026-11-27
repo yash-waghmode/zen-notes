@@ -48,6 +48,11 @@ class ZenApp {
     this.saveTimers = new Map();
     this.pendingSaves = new Map();
     this.gitSnapshotTimer = null;
+    this._vaultRecalcTimer = null;
+    this.showAssetsFolder = false;
+    this.gitAvailable = !this.isTauri;
+    this._quotaWarned = false;
+    this._isClosingWindow = false;
     this.vaultUnlisten = null;
     this.isSyncingVault = false;
     this.syncQueued = false;
@@ -121,7 +126,9 @@ class ZenApp {
     const iconEl = document.getElementById('theme-icon');
     const btnEl = document.getElementById('theme-toggle-btn');
     if (iconEl) {
-      iconEl.textContent = valid === 'light' ? '🌙' : '☀️';
+      iconEl.innerHTML = valid === 'light'
+        ? '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/></svg>'
+        : '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
     }
     if (btnEl) {
       btnEl.title =
@@ -170,6 +177,7 @@ class ZenApp {
     this.markdownInput = new LivePreviewEditor(this.editorContainer, {
       onInput: () => this.saveCurrentNote(),
       onOpenWikilink: (target, opts) => this.openNote(target, { ...opts, pane: 'primary' }),
+      onOpenExternalLink: url => this.openExternalUrl(url),
       getNoteTitles: () => this.getWikilinkSuggestions(),
       onPasteImage: (file, dataUrl) => this.handlePasteImage(file, dataUrl),
       resolveAssetSrc: src => this.resolveAssetSrcSync(src),
@@ -259,7 +267,11 @@ class ZenApp {
     this.splitGraphOrphansToggle = document.getElementById('split-graph-orphans-toggle');
     this.splitGraphRepelSlider = document.getElementById('split-graph-repel-slider');
     this.splitGraphDistSlider = document.getElementById('split-graph-dist-slider');
+    this.splitGraphCenterSlider = document.getElementById('split-graph-center-slider');
+    this.splitGraphFadeSlider = document.getElementById('split-graph-fade-slider');
     this.splitGraphFitBtn = document.getElementById('split-graph-fit-btn');
+    this.splitGraphSettingsBtn = document.getElementById('split-graph-settings-btn');
+    this.splitGraphSettingsPopover = document.getElementById('split-graph-settings-popover');
     this.graphLocalToggle = document.getElementById('graph-local-toggle');
     this.templateModal = document.getElementById('template-modal-backdrop');
     this.templateListEl = document.getElementById('template-list');
@@ -267,6 +279,7 @@ class ZenApp {
       this.splitEditor = new LivePreviewEditor(this.splitEditorContainer, {
         onInput: () => this.saveSplitNote(),
         onOpenWikilink: (target, opts) => this.openSplitNoteByTarget(target, opts),
+        onOpenExternalLink: url => this.openExternalUrl(url),
         getNoteTitles: () => this.getWikilinkSuggestions(),
         onPasteImage: (file, dataUrl) => this.handlePasteImage(file, dataUrl),
         resolveAssetSrc: src => this.resolveAssetSrcSync(src),
@@ -277,7 +290,11 @@ class ZenApp {
     this.graphOrphansToggle = document.getElementById('graph-orphans-toggle');
     this.graphRepelSlider = document.getElementById('graph-repel-slider');
     this.graphDistSlider = document.getElementById('graph-dist-slider');
+    this.graphCenterSlider = document.getElementById('graph-center-slider');
+    this.graphFadeSlider = document.getElementById('graph-fade-slider');
     this.graphFitBtn = document.getElementById('graph-fit-btn');
+    this.graphSettingsBtn = document.getElementById('graph-settings-btn');
+    this.graphSettingsPopover = document.getElementById('graph-settings-popover');
   }
 
   // =========================================================================
@@ -373,6 +390,25 @@ class ZenApp {
     this.leftResizer?.classList.toggle('hidden', shouldCollapse);
   }
 
+  handleResponsiveSidebars() {
+    if (typeof window === 'undefined') return;
+    const w = window.innerWidth;
+    if (this.splitActive && w <= 1366) {
+      if (this.rightSidebar && !this.rightSidebar.classList.contains('collapsed')) {
+        this.toggleRightSidebar(false);
+      }
+    }
+    if (this.splitActive && w <= 960) {
+      if (this.leftSidebar && !this.leftSidebar.classList.contains('collapsed')) {
+        this.toggleLeftSidebar(false);
+      }
+    } else if (!this.splitActive && w <= 900) {
+      if (this.rightSidebar && !this.rightSidebar.classList.contains('collapsed')) {
+        this.toggleRightSidebar(false);
+      }
+    }
+  }
+
   toggleRightSidebar(forceOpen = null) {
     const shouldCollapse =
       forceOpen === true
@@ -419,7 +455,7 @@ class ZenApp {
       this.vaultLabel.textContent = 'Zen Vault (Browser)';
       this.vaultLabel.title = 'In-browser fallback storage (localStorage)';
     }
-    this.setGitStatus('✓ Synced', 'synced', 'Browser Snapshot Sync');
+    this.setGitStatus('Synced', 'synced', 'Browser Snapshot Sync');
 
     const loaded = this.loadBrowserVault();
     if (!loaded) {
@@ -515,9 +551,42 @@ class ZenApp {
           assets: this.browserAssets
         })
       );
+      this._quotaWarned = false;
+      return true;
     } catch (err) {
+      const isQuota =
+        err &&
+        (err.name === 'QuotaExceededError' ||
+          err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+          err.code === 22 ||
+          err.code === 1014);
+      if (isQuota) {
+        if (this.statusTime) {
+          this.statusTime.textContent = 'Storage quota exceeded — remove large images or use desktop app';
+        }
+        if (!this._quotaWarned) {
+          this._quotaWarned = true;
+          this.showToastNotification('Browser storage quota exceeded. Large pasted images cannot be saved in browser fallback mode.');
+        }
+      }
       console.warn('Could not persist browser vault to localStorage:', err);
+      return false;
     }
+  }
+
+  showToastNotification(message) {
+    if (!message || typeof document === 'undefined') return;
+    let toast = document.getElementById('zen-toast');
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.id = 'zen-toast';
+      toast.className = 'zen-toast';
+      document.body.appendChild(toast);
+    }
+    toast.textContent = message;
+    toast.classList.remove('hidden');
+    clearTimeout(this._toastTimer);
+    this._toastTimer = setTimeout(() => toast.classList.add('hidden'), 5000);
   }
 
   addFolderAncestors(folderPath) {
@@ -540,13 +609,32 @@ class ZenApp {
       this.vaultLabel.title = vaultDir;
     }
 
-    // Initialize Git repository automatically
+    // Detect Git availability before initializing repo
     try {
-      await this.invoke('init_git_repo', { vaultDir });
-      this.setGitStatus('✓ Synced', 'synced', 'Git repository initialized');
-    } catch (err) {
-      console.warn('Git init warning:', err);
-      this.setGitStatus('Git N/A', 'warn', String(err));
+      this.gitAvailable = await this.invoke('check_git_available');
+    } catch {
+      this.gitAvailable = false;
+    }
+
+    const snapBtn = document.getElementById('git-snapshot-now-btn');
+    if (this.gitAvailable) {
+      if (snapBtn) {
+        snapBtn.disabled = false;
+        snapBtn.title = 'Create Git Snapshot Now';
+      }
+      try {
+        await this.invoke('init_git_repo', { vaultDir });
+        this.setGitStatus('Synced', 'synced', 'Git repository initialized');
+      } catch (err) {
+        console.warn('Git init warning:', err);
+        this.setGitStatus('Git N/A', 'muted', 'Git snapshot history unavailable for this folder');
+      }
+    } else {
+      if (snapBtn) {
+        snapBtn.disabled = true;
+        snapBtn.title = 'Git is not installed on this system';
+      }
+      this.setGitStatus('Git N/A', 'muted', 'Git not detected — snapshot history disabled');
     }
 
     let [metadataList, folderList] = await Promise.all([
@@ -563,7 +651,7 @@ class ZenApp {
         title: welcomeTitle,
         folderRelPath: null
       });
-      await this.invoke('save_note', { filePath, content: welcomeContent });
+      await this.invoke('save_note', { vaultDir, filePath, content: welcomeContent });
       localStorage.setItem('zen_notes_vault_seeded', '1');
       [metadataList, folderList] = await Promise.all([
         this.invoke('list_vault_notes', { vaultDir }),
@@ -583,7 +671,7 @@ class ZenApp {
     await Promise.all(
       metadataList.map(async meta => {
         try {
-          const content = await this.invoke('read_note', { filePath: meta.file_path });
+          const content = await this.invoke('read_note', { vaultDir, filePath: meta.file_path });
           const { outlinks, tags } = this.parseMetadata(content);
           const relPath = meta.rel_path || (meta.folder ? `${meta.folder}/${meta.title}.md` : `${meta.title}.md`);
           loadedNotes[relPath] = {
@@ -637,10 +725,22 @@ class ZenApp {
     if (this.noteHeaderEl) this.noteHeaderEl.classList.add('hidden');
     if (this.noteTitleInput) this.noteTitleInput.value = '';
     if (this.breadcrumbsEl) this.breadcrumbsEl.innerHTML = '';
+    this.editorView?.classList.add('hidden');
+    this.renderedView?.classList.add('hidden');
+    this.graphViewPanel?.classList.add('hidden');
+    this.blankTabView?.classList.remove('hidden');
+    this.renderBlankRecent();
+    const isEmptyVault = Object.keys(this.notes).length === 0;
+    const subEl = this.blankTabView?.querySelector('.blank-space-sub');
+    if (subEl) {
+      subEl.textContent = isEmptyVault
+        ? 'This vault folder is empty. Create your first note or start from today’s daily note.'
+        : 'Open a note, start writing, or explore your knowledge graph.';
+    }
     this.statusFilename.textContent = 'No note open';
     this.statusWords.textContent = '0 words';
     this.statusChars.textContent = '0 chars';
-    if (this.statusTime) this.statusTime.textContent = 'Vault empty';
+    if (this.statusTime) this.statusTime.textContent = isEmptyVault ? 'Empty vault' : 'Ready';
     this.renderRightSidebar();
   }
 
@@ -705,7 +805,7 @@ class ZenApp {
             existing.folder !== (meta.folder || '')
           ) {
             try {
-              const content = await this.invoke('read_note', { filePath: meta.file_path });
+              const content = await this.invoke('read_note', { vaultDir: this.vaultDir, filePath: meta.file_path });
               if (
                 !existing ||
                 existing.content !== content ||
@@ -958,7 +1058,8 @@ class ZenApp {
     if (!this.calStreakBadgeEl) return;
     const streak = this.computeDailyStreak();
     if (streak > 0) {
-      this.calStreakBadgeEl.textContent = `🔥 ${streak}d`;
+      const countEl = this.calStreakBadgeEl.querySelector('.streak-count');
+      if (countEl) countEl.textContent = `${streak}d`;
       this.calStreakBadgeEl.title = `${streak}-day consecutive Daily Note streak`;
       this.calStreakBadgeEl.classList.remove('hidden');
     } else {
@@ -1026,18 +1127,11 @@ class ZenApp {
   }
 
   parseMetadata(content) {
-    const wikilinkRegex = /\[\[(.*?)\]\]/g;
-    const tagRegex = /(?:^|\s)(#[a-zA-Z0-9_\-]+)/g;
-
+    const normalized = (content || '').replace(/\r\n/g, '\n');
     const outlinks = [];
-    let match;
-    while ((match = wikilinkRegex.exec(content)) !== null) {
-      const link = match[1].split('|')[0].trim();
-      if (link && !outlinks.includes(link)) outlinks.push(link);
-    }
-
     const tags = [];
-    const { props } = this.parseFrontmatter(content);
+
+    const { props, bodyStart, hasFrontmatter } = this.parseFrontmatter(normalized);
     if (props.tags) {
       const fmTags = Array.isArray(props.tags) ? props.tags : String(props.tags).split(/[\s,]+/);
       for (const rawT of fmTags) {
@@ -1048,7 +1142,47 @@ class ZenApp {
       }
     }
 
-    while ((match = tagRegex.exec(content)) !== null) {
+    // Strip frontmatter and fenced code blocks before scanning body
+    const body = hasFrontmatter ? normalized.slice(bodyStart) : normalized;
+    const bodyLines = body.split('\n');
+    const nonCodeLines = [];
+    let fenceChar = '';
+    for (const line of bodyLines) {
+      const trimmed = line.trimStart();
+      if (!fenceChar) {
+        if (trimmed.startsWith('```')) {
+          fenceChar = '```';
+          continue;
+        }
+        if (trimmed.startsWith('~~~')) {
+          fenceChar = '~~~';
+          continue;
+        }
+        nonCodeLines.push(line);
+      } else {
+        if (trimmed.startsWith(fenceChar)) {
+          fenceChar = '';
+        }
+      }
+    }
+
+    // Strip inline code spans and URLs so #anchors or [[...]] inside them are ignored
+    let cleaned = nonCodeLines.join('\n');
+    cleaned = cleaned.replace(/(`+)([\s\S]*?)\1/g, ' ');
+    cleaned = cleaned.replace(/!\[[^\]]*\]\((?:[^()\s]+|\([^()\s]*\))+\)/g, ' ');
+    cleaned = cleaned.replace(/\[([^\]]+)\]\((?:[^()\s]+|\([^()\s]*\))+\)/g, '$1');
+    cleaned = cleaned.replace(/https?:\/\/[^\s<>)\]]+/gi, ' ');
+
+    const wikilinkRegex = /\[\[(.*?)\]\]/g;
+    const tagRegex = /(?:^|\s)(#[a-zA-Z0-9_\-]+)/g;
+
+    let match;
+    while ((match = wikilinkRegex.exec(cleaned)) !== null) {
+      const link = match[1].split('|')[0].trim();
+      if (link && !outlinks.includes(link)) outlinks.push(link);
+    }
+
+    while ((match = tagRegex.exec(cleaned)) !== null) {
       const tag = match[1].trim();
       if (!tags.includes(tag)) tags.push(tag);
     }
@@ -1164,7 +1298,7 @@ class ZenApp {
     return cleanFolder ? `${cleanFolder}/${title}.md` : `${title}.md`;
   }
 
-  resolveNoteKey(target) {
+  resolveNoteKey(target, srcFolder = null) {
     if (!target) return null;
     const raw = String(target).trim();
     if (!raw) return null;
@@ -1178,8 +1312,13 @@ class ZenApp {
       }
     }
 
-    // Match by title (prefer active note's folder, then root, then first match)
-    const activeFolder = this.activeNote && this.notes[this.activeNote] ? this.notes[this.activeNote].folder : '';
+    // Match by title (prefer source note's folder, then root, then first match)
+    const activeFolder =
+      srcFolder !== null
+        ? srcFolder
+        : this.activeNote && this.notes[this.activeNote]
+          ? this.notes[this.activeNote].folder
+          : '';
     const exactMatches = [];
     const ciMatches = [];
     for (const [key, note] of Object.entries(this.notes)) {
@@ -1212,19 +1351,84 @@ class ZenApp {
   }
 
   updateGraphLinks() {
-    for (const key of Object.keys(this.notes)) {
-      this.notes[key].backlinks = [];
+    const lowerKeyMap = new Map();
+    const titleMap = new Map();
+    const lowerTitleMap = new Map();
+
+    for (const [key, note] of Object.entries(this.notes)) {
+      note.backlinks = [];
+      lowerKeyMap.set(key.replace(/\.md$/i, '').toLowerCase(), key);
+      const t = note.title || '';
+      if (!titleMap.has(t)) titleMap.set(t, []);
+      titleMap.get(t).push(key);
+      const lt = t.toLowerCase();
+      if (!lowerTitleMap.has(lt)) lowerTitleMap.set(lt, []);
+      lowerTitleMap.get(lt).push(key);
     }
+
+    const resolveFast = (target, srcFolder) => {
+      if (!target) return null;
+      const raw = String(target).trim();
+      if (!raw) return null;
+      if (this.notes[raw]) return raw;
+      if (this.notes[`${raw}.md`]) return `${raw}.md`;
+
+      const lowerNoExt = raw.replace(/\.md$/i, '').toLowerCase();
+      if (lowerKeyMap.has(lowerNoExt)) return lowerKeyMap.get(lowerNoExt);
+
+      const candidates = titleMap.get(raw) || lowerTitleMap.get(raw.toLowerCase());
+      if (!candidates || candidates.length === 0) return null;
+      if (candidates.length === 1) return candidates[0];
+
+      const sameFolder = candidates.find(k => this.notes[k].folder === srcFolder);
+      if (sameFolder) return sameFolder;
+      const rootMatch = candidates.find(k => !this.notes[k].folder);
+      return rootMatch || candidates[0];
+    };
 
     for (const [srcKey, note] of Object.entries(this.notes)) {
       for (const target of note.outlinks) {
-        const targetKey = this.resolveNoteKey(target);
+        const targetKey = resolveFast(target, note.folder);
         if (targetKey && this.notes[targetKey]) {
           if (!this.notes[targetKey].backlinks.includes(srcKey)) {
             this.notes[targetKey].backlinks.push(srcKey);
           }
         }
       }
+    }
+  }
+
+  scheduleVaultRecalc({ delay = 450 } = {}) {
+    if (this._vaultRecalcTimer) {
+      clearTimeout(this._vaultRecalcTimer);
+    }
+    this._vaultRecalcTimer = setTimeout(() => {
+      this._vaultRecalcTimer = null;
+      this.updateGraphLinks();
+      this.renderRightSidebar();
+      this.renderGlobalTags();
+    }, delay);
+  }
+
+  flushVaultRecalc() {
+    if (!this._vaultRecalcTimer) return;
+    clearTimeout(this._vaultRecalcTimer);
+    this._vaultRecalcTimer = null;
+    this.updateGraphLinks();
+    this.renderRightSidebar();
+    this.renderGlobalTags();
+  }
+
+  async openExternalUrl(url) {
+    if (!url || !/^https?:\/\//i.test(url)) return;
+    if (this.isTauri) {
+      try {
+        await this.invoke('open_external_url', { url });
+      } catch (err) {
+        console.warn('Could not open external URL:', url, err);
+      }
+    } else {
+      window.open(url, '_blank', 'noopener,noreferrer');
     }
   }
 
@@ -1255,11 +1459,16 @@ class ZenApp {
       return curr;
     };
 
+    const isHiddenAssetFolder = fp =>
+      !this.showAssetsFolder && (fp === 'assets' || fp.startsWith('assets/'));
+
     for (const folderPath of this.folders) {
+      if (isHiddenAssetFolder(folderPath)) continue;
       ensureFolderNode(folderPath);
     }
 
     for (const note of Object.values(this.notes)) {
+      if (isHiddenAssetFolder(note.folder || '')) continue;
       const parent = ensureFolderNode(note.folder || '');
       parent.notes.push(note);
     }
@@ -1325,7 +1534,7 @@ class ZenApp {
       const li = document.createElement('li');
       li.className = `tree-row tree-item ${this.activeNote === key ? 'active' : ''}`;
       li.title = key;
-      li.innerHTML = `<span class="tree-chevron">📌</span><span class="tree-label">${this.escapeHtml(note.title)}</span>`;
+      li.innerHTML = `<span class="tree-chevron"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg></span><span class="tree-label">${this.escapeHtml(note.title)}</span>`;
       li.addEventListener('click', e => this.openNote(key, { newTab: e.ctrlKey || e.metaKey }));
       this.pinnedListEl.appendChild(li);
     }
@@ -1369,7 +1578,7 @@ class ZenApp {
           const archBtn = document.createElement('button');
           archBtn.className = 'tree-archive-btn';
           archBtn.title = 'Move folder to _archive';
-          archBtn.textContent = '📦';
+          archBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9M10 13h4"/></svg>';
           archBtn.addEventListener('click', e => {
             e.stopPropagation();
             this.archiveFolder(folderNode.path);
@@ -1470,7 +1679,7 @@ class ZenApp {
           const archBtn = document.createElement('button');
           archBtn.className = 'tree-archive-btn';
           archBtn.title = 'Move note to _archive';
-          archBtn.textContent = '📦';
+          archBtn.innerHTML = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9M10 13h4"/></svg>';
           archBtn.addEventListener('click', e => {
             e.stopPropagation();
             this.archiveNote(note.relPath);
@@ -2014,12 +2223,12 @@ class ZenApp {
 
     if (target.type === 'folder') {
       items.push(
-        { label: '📄 New Note Here', onClick: () => this.createNoteInFolder(target.path) },
-        { label: '📁 New Folder Here', onClick: () => this.createSubfolder(target.path) },
-        { label: '✏️ Rename Folder', onClick: () => this.renameFolderPrompt(target.path, target.name) },
+        { label: 'New Note Here', onClick: () => this.createNoteInFolder(target.path) },
+        { label: 'New Folder Here', onClick: () => this.createSubfolder(target.path) },
+        { label: 'Rename Folder', onClick: () => this.renameFolderPrompt(target.path, target.name) },
         { divider: true },
         {
-          label: '📋 Copy Path',
+          label: 'Copy Path',
           onClick: () =>
             this.copyToClipboard(
               this.vaultDir ? `${this.vaultDir}/${target.path}` : target.path,
@@ -2027,19 +2236,19 @@ class ZenApp {
             )
         },
         {
-          label: '📋 Copy Relative Path',
+          label: 'Copy Relative Path',
           onClick: () => this.copyToClipboard(target.path, 'Relative path copied')
         },
         { divider: true }
       );
       if (!target.isArchive) {
         items.push({
-          label: '📦 Move to Archive',
+          label: 'Move to Archive',
           onClick: () => this.archiveFolder(target.path)
         });
       }
       items.push({
-        label: '🗑️ Delete Permanently',
+        label: 'Delete Permanently',
         danger: true,
         onClick: () => this.deleteItemPermanently('folder', target.path)
       });
@@ -2051,25 +2260,25 @@ class ZenApp {
 
       const isPinned = this.pinnedNotes.has(noteKey);
       items.push(
-        { label: '📑 Open in New Tab', onClick: () => this.openNote(noteKey, { newTab: true }) },
+        { label: 'Open in New Tab', onClick: () => this.openNote(noteKey, { newTab: true }) },
         { label: '◫ Split Right', onClick: () => this.openSplitMode(noteKey, { newTab: true, focus: true }) },
-        { label: '🌐 Export as HTML', onClick: () => this.exportNoteAsHtml(noteKey) },
-        { label: isPinned ? '📌 Unpin Note' : '📌 Pin Note', onClick: () => this.togglePinNote(noteKey) },
-        { label: '✏️ Rename Note', onClick: () => this.renameNotePrompt(noteKey) },
-        { label: '🧬 Duplicate Note', onClick: () => this.duplicateNote(noteKey) },
+        { label: 'Export as HTML', onClick: () => this.exportNoteAsHtml(noteKey) },
+        { label: isPinned ? 'Unpin Note' : 'Pin Note', onClick: () => this.togglePinNote(noteKey) },
+        { label: 'Rename Note', onClick: () => this.renameNotePrompt(noteKey) },
+        { label: 'Duplicate Note', onClick: () => this.duplicateNote(noteKey) },
         { divider: true },
-        { label: '📋 Copy Path', onClick: () => this.copyToClipboard(fullPath, 'Path copied') },
-        { label: '📋 Copy Relative Path', onClick: () => this.copyToClipboard(relPath, 'Relative path copied') },
+        { label: 'Copy Path', onClick: () => this.copyToClipboard(fullPath, 'Path copied') },
+        { label: 'Copy Relative Path', onClick: () => this.copyToClipboard(relPath, 'Relative path copied') },
         { divider: true }
       );
       if (!target.isArchive) {
         items.push({
-          label: '📦 Move to Archive',
+          label: 'Move to Archive',
           onClick: () => this.archiveNote(noteKey)
         });
       }
       items.push({
-        label: '🗑️ Delete Permanently',
+        label: 'Delete Permanently',
         danger: true,
         onClick: () => this.deleteItemPermanently('note', noteKey)
       });
@@ -2094,7 +2303,7 @@ class ZenApp {
       }
       if (isRealNote) {
         items.push({
-          label: '🌐 Export as HTML',
+          label: 'Export as HTML',
           onClick: () => this.exportNoteAsHtml(tabKey)
         });
       }
@@ -2111,7 +2320,7 @@ class ZenApp {
       const selected = ed.getSelectedText();
       items.push(
         {
-          label: '✂️ Cut',
+          label: 'Cut',
           shortcut: 'Ctrl+X',
           onClick: async () => {
             if (selected) {
@@ -2121,14 +2330,14 @@ class ZenApp {
           }
         },
         {
-          label: '📋 Copy',
+          label: 'Copy',
           shortcut: 'Ctrl+C',
           onClick: async () => {
             if (selected) await this.copyToClipboard(selected, 'Copied');
           }
         },
         {
-          label: '📥 Paste',
+          label: 'Paste',
           shortcut: 'Ctrl+V',
           onClick: async () => {
             try {
@@ -2141,7 +2350,7 @@ class ZenApp {
         },
         { divider: true },
         {
-          label: '✏️ Format',
+          label: 'Format',
           shortcut: '▸',
           submenu: [
             { label: 'B  Bold', shortcut: 'Ctrl+B', onClick: () => ed.wrapSelection('**', '**', 'bold') },
@@ -2158,32 +2367,32 @@ class ZenApp {
             { label: 'H2  Heading 2', onClick: () => ed.applyBlockFormat('h2') },
             { label: 'H3  Heading 3', onClick: () => ed.applyBlockFormat('h3') },
             { label: '•  Bullet List', onClick: () => ed.applyBlockFormat('bullet') },
-            { label: '☑  Checklist', onClick: () => ed.applyBlockFormat('checklist') },
-            { label: '❝  Blockquote', onClick: () => ed.applyBlockFormat('blockquote') },
+            { label: 'Checklist', onClick: () => ed.applyBlockFormat('checklist') },
+            { label: 'Blockquote', onClick: () => ed.applyBlockFormat('blockquote') },
             { label: '¶  Plain Paragraph', onClick: () => ed.applyBlockFormat('paragraph') }
           ]
         },
         {
-          label: '➕ Insert',
+          label: 'Insert',
           shortcut: '▸',
           submenu: [
-            { label: '🔗 Wikilink', shortcut: '[[...]]', onClick: () => ed.wrapSelection('[[', ']]', '') },
+            { label: 'Wikilink', shortcut: '[[...]]', onClick: () => ed.wrapSelection('[[', ']]', '') },
             {
-              label: '📊 Table (3×3)',
+              label: 'Table (3×3)',
               onClick: () =>
                 ed.insertAtCursor(
                   '\n| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n| Cell 1 | Cell 2 | Cell 3 |\n| Cell 4 | Cell 5 | Cell 6 |\n'
                 )
             },
             {
-              label: '⚡ Progress Callout',
+              label: 'Progress Callout',
               onClick: () => ed.insertProgressCallout()
             },
             {
-              label: '📋 Note Template',
+              label: 'Note Template',
               onClick: () => this.openTemplatePicker({ mode: 'insert', editor: ed })
             },
-            { label: '📅 Today’s Date', onClick: () => ed.insertAtCursor(this.getTodayDateString()) }
+            { label: 'Today’s Date', onClick: () => ed.insertAtCursor(this.getTodayDateString()) }
           ]
         }
       );
@@ -2325,7 +2534,7 @@ class ZenApp {
       const displayTitle = isBlank
         ? 'New Tab'
         : isGraph
-        ? '🕸️ Graph View'
+        ? 'Graph View'
         : note
         ? note.title
         : noteKey.replace(/\.md$/i, '');
@@ -2520,7 +2729,7 @@ class ZenApp {
       const note = this.notes[key];
       const btn = document.createElement('button');
       btn.className = 'blank-recent-chip';
-      btn.textContent = `${this.pinnedNotes.has(key) ? '📌 ' : ''}${note.title}`;
+      btn.textContent = note.title;
       btn.title = key;
       btn.addEventListener('click', () => this.openNote(key, { pane }));
       containerEl.appendChild(btn);
@@ -2647,7 +2856,7 @@ class ZenApp {
             title,
             folderRelPath: folderRelPath || null
           });
-          await this.invoke('save_note', { filePath, content });
+          await this.invoke('save_note', { vaultDir: this.vaultDir, filePath, content });
           this.notes[noteKey] = {
             title,
             filePath,
@@ -2691,6 +2900,7 @@ class ZenApp {
     ) {
       try {
         const diskContent = await this.invoke('read_note', {
+          vaultDir: this.vaultDir,
           filePath: this.notes[noteKey].filePath
         });
         this.notes[noteKey].content = diskContent;
@@ -2949,19 +3159,51 @@ class ZenApp {
       this.notes[finalKey] = note;
       this._migrateNoteKey(oldKey, finalKey);
 
-      // Auto-Link Refactoring across all notes in vault: [[Old Title]] -> [[New Title]]
-      const linkPattern = new RegExp(
-        `\\[\\[\\s*${this.escapeRegExp(oldTitle)}\\s*(\\|[^\\]]*)?\\]\\]`,
+      // Auto-Link Refactoring across all notes in vault (folder-aware for same-named notes)
+      const oldRelNoExt = oldKey.replace(/\.md$/i, '');
+      const finalRelNoExt = finalKey.replace(/\.md$/i, '');
+      const titlePattern = new RegExp(
+        `\\[\\[\\s*(?:${this.escapeRegExp(oldRelNoExt)}|${this.escapeRegExp(oldTitle)})\\s*(\\|[^\\]]*)?\\]\\]`,
         'g'
       );
 
       const modifiedSaves = [];
       for (const [nTitle, nObj] of Object.entries(this.notes)) {
         if (!nObj.content) continue;
-        const updatedContent = nObj.content.replace(linkPattern, (match, aliasPart) => {
-          return aliasPart ? `[[${finalTitle}${aliasPart}]]` : `[[${finalTitle}]]`;
+        let didChange = false;
+        const updatedContent = nObj.content.replace(titlePattern, (fullMatch, aliasPart) => {
+          const inner = fullMatch.slice(2, -2);
+          const rawTarget = (aliasPart ? inner.slice(0, inner.indexOf('|')) : inner).trim();
+          const isPathQualified = rawTarget.includes('/');
+          if (isPathQualified) {
+            if (rawTarget.toLowerCase() === oldRelNoExt.toLowerCase()) {
+              didChange = true;
+              return `[[${finalRelNoExt}${aliasPart || ''}]]`;
+            }
+            return fullMatch;
+          }
+          // Unqualified [[Old Title]]: only refactor if this note's folder resolves it to this note
+          const sameFolderDup = Object.entries(this.notes).some(
+            ([k, other]) =>
+              k !== finalKey &&
+              other.title.toLowerCase() === oldTitle.toLowerCase() &&
+              (other.folder || '') === (nObj.folder || '')
+          );
+          const rootDup = Object.entries(this.notes).some(
+            ([k, other]) =>
+              k !== finalKey &&
+              other.title.toLowerCase() === oldTitle.toLowerCase() &&
+              !(other.folder || '')
+          );
+          const noteFolder = nObj.folder || '';
+          const oldFolder = note.folder || '';
+          const resolvesToThisNote =
+            noteFolder === oldFolder || (!sameFolderDup && (!oldFolder || !rootDup));
+          if (!resolvesToThisNote) return fullMatch;
+          didChange = true;
+          return `[[${finalTitle}${aliasPart || ''}]]`;
         });
-        if (updatedContent !== nObj.content) {
+        if (didChange && updatedContent !== nObj.content) {
           nObj.content = updatedContent;
           const { outlinks, tags } = this.parseMetadata(updatedContent);
           nObj.outlinks = outlinks;
@@ -2972,6 +3214,7 @@ class ZenApp {
           if (this.isTauri && nObj.filePath) {
             modifiedSaves.push(
               this.invoke('save_note', {
+                vaultDir: this.vaultDir,
                 filePath: nObj.filePath,
                 content: updatedContent
               })
@@ -3045,7 +3288,7 @@ class ZenApp {
   }
 
   scheduleGitSnapshot(noteTitle) {
-    if (!this.isTauri || !this.vaultDir) return;
+    if (!this.isTauri || !this.vaultDir || !this.gitAvailable) return;
     if (this.gitSnapshotTimer) {
       clearTimeout(this.gitSnapshotTimer);
     }
@@ -3061,7 +3304,7 @@ class ZenApp {
       if (this.activeNote && this.notes[this.activeNote]) {
         this.recordBrowserSnapshot(this.activeNote, this.notes[this.activeNote].content);
         this.persistBrowserVault();
-        this.setGitStatus('✓ Synced', 'synced', 'Browser Snapshot Saved');
+        this.setGitStatus('Synced', 'synced', 'Browser Snapshot Saved');
         if (this.rightSidebarTab === 'history') this.renderHistoryPanel();
       }
       return;
@@ -3074,13 +3317,13 @@ class ZenApp {
         vaultDir: this.vaultDir,
         noteTitle: noteTitle || this.activeNote || null
       });
-      this.setGitStatus('✓ Synced', 'synced', 'All changes committed to Git');
+      this.setGitStatus('Synced', 'synced', 'All changes committed to Git');
       if (this.rightSidebarTab === 'history') {
         this.renderHistoryPanel();
       }
     } catch (err) {
       console.warn('Git snapshot failed:', err);
-      this.setGitStatus('⚠ Git Error', 'warn', String(err));
+      this.setGitStatus('Git Error', 'warn', String(err));
     }
   }
 
@@ -3097,9 +3340,7 @@ class ZenApp {
     note.outlinks = outlinks;
     note.tags = tags;
 
-    this.updateGraphLinks();
-    this.renderRightSidebar();
-    this.renderGlobalTags();
+    this.scheduleVaultRecalc();
     this.renderPropertiesBar();
     this.updateStats();
     if (this.splitActive && this.splitNote === title && this.splitEditor) {
@@ -3141,6 +3382,7 @@ class ZenApp {
     this.pendingSaves.delete(title);
     try {
       await this.invoke('save_note', {
+        vaultDir: this.vaultDir,
         filePath: pending.filePath,
         content: pending.content
       });
@@ -3345,7 +3587,7 @@ class ZenApp {
           filePath: note.filePath,
           commitHash: commit.hash
         });
-        const restoredContent = await this.invoke('read_note', { filePath: note.filePath });
+        const restoredContent = await this.invoke('read_note', { vaultDir: this.vaultDir, filePath: note.filePath });
         note.content = restoredContent;
         const { outlinks, tags } = this.parseMetadata(restoredContent);
         note.outlinks = outlinks;
@@ -3357,7 +3599,7 @@ class ZenApp {
         this.renderHistoryPanel();
         if (!this.isEditMode) this.renderMarkdown();
         if (this.statusTime) this.statusTime.textContent = `Restored ${commit.short_hash}`;
-        this.setGitStatus('✓ Synced', 'synced', 'Version restored and committed');
+        this.setGitStatus('Synced', 'synced', 'Version restored and committed');
       } catch (err) {
         console.error('Failed to restore version:', err);
         if (this.statusTime) this.statusTime.textContent = 'Restore failed';
@@ -3536,7 +3778,7 @@ class ZenApp {
     srcNote.tags = tags;
 
     if (this.isTauri && srcNote.filePath) {
-      await this.invoke('save_note', { filePath: srcNote.filePath, content: srcNote.content });
+      await this.invoke('save_note', { vaultDir: this.vaultDir, filePath: srcNote.filePath, content: srcNote.content });
       this.scheduleGitSnapshot(srcNote.title);
     } else {
       this.persistBrowserVault();
@@ -3578,7 +3820,7 @@ class ZenApp {
       return `\u0000CODE${idx}\u0000`;
     });
 
-    // Images ![alt](src) (protect from wikilink/italic regexes)
+    // Images ![alt](src) (protect from link/wikilink/italic regexes)
     const imgSlots = [];
     out = out.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, (_, alt, src) => {
       const idx = imgSlots.length;
@@ -3589,6 +3831,20 @@ class ZenApp {
         `<img class="md-image" src="${this.escapeAttr(initialSrc)}" data-asset-src="${this.escapeAttr(decodedSrc)}" alt="${this.escapeAttr(alt)}">`
       );
       return `\u0000IMG${idx}\u0000`;
+    });
+
+    // Standard Markdown links [label](url) (protect http(s) URLs from italic/tag regexes)
+    const linkSlots = [];
+    out = out.replace(/\[([^\]]+)\]\(((?:[^()\s]+|\([^()\s]*\))+)(?:\s+&quot;[^&]*&quot;)?\)/g, (full, label, rawHref) => {
+      const decodedHref = rawHref.replace(/&amp;/g, '&').trim();
+      if (!/^https?:\/\//i.test(decodedHref)) {
+        return full;
+      }
+      const idx = linkSlots.length;
+      linkSlots.push(
+        `<a class="md-link" href="${this.escapeAttr(decodedHref)}" data-external-url="${this.escapeAttr(decodedHref)}" title="${this.escapeAttr(decodedHref)}" rel="noopener noreferrer">${label}</a>`
+      );
+      return `\u0000LINK${idx}\u0000`;
     });
 
     // Wikilinks [[target]] or [[target|alias]]
@@ -3608,7 +3864,8 @@ class ZenApp {
     // Tags
     out = out.replace(/(^|\s)(#[a-zA-Z0-9_\-]+)/g, '$1<span class="md-tag">$2</span>');
 
-    // Restore images & inline code
+    // Restore links, images & inline code
+    out = out.replace(/\u0000LINK(\d+)\u0000/g, (_, idx) => linkSlots[Number(idx)]);
     out = out.replace(/\u0000IMG(\d+)\u0000/g, (_, idx) => imgSlots[Number(idx)]);
     out = out.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeSlots[Number(idx)]);
     return out;
@@ -3627,7 +3884,14 @@ class ZenApp {
   }
 
   renderMarkdown() {
-    const raw = (this.markdownInput.value || '').replace(/\r\n/g, '\n');
+    this.renderMarkdownInto(this.markdownInput.value || '', this.markdownOutput, this.activeNote);
+  }
+
+  renderMarkdownInto(rawContent, outputEl, noteKey = this.activeNote) {
+    if (!outputEl) return;
+    const normalized = (rawContent || '').replace(/\r\n/g, '\n');
+    const { bodyStart, hasFrontmatter } = this.parseFrontmatter(normalized);
+    const raw = hasFrontmatter ? normalized.slice(bodyStart) : normalized;
     const lines = raw.split('\n');
     const blocks = [];
     let headingIdx = 0;
@@ -3781,6 +4045,22 @@ class ZenApp {
         continue;
       }
 
+      // 7b. Ordered list item
+      const olMatch = line.match(/^[ \t]*(\d+)\.\s+(.*)$/);
+      if (olMatch) {
+        const startNum = parseInt(olMatch[1], 10);
+        const listItems = [];
+        while (i < lines.length) {
+          const olm = lines[i].match(/^[ \t]*\d+\.\s+(.*)$/);
+          if (!olm) break;
+          listItems.push(`<li>${this._renderInlineHtml(olm[1])}</li>`);
+          i++;
+        }
+        const startAttr = startNum !== 1 ? ` start="${startNum}"` : '';
+        blocks.push(`<ol class="md-list md-ol-list"${startAttr}>${listItems.join('')}</ol>`);
+        continue;
+      }
+
       // 8. Blockquote
       if (/^>\s?/.test(trimmed)) {
         const quoteLines = [];
@@ -3803,10 +4083,11 @@ class ZenApp {
       i++;
     }
 
-    this.markdownOutput.innerHTML = blocks.join('\n');
+    outputEl.innerHTML = blocks.join('\n');
+    const isSecondary = outputEl === this.splitMarkdownOutput;
 
     // Resolve local vault asset images in View Mode
-    this.markdownOutput.querySelectorAll('img[data-asset-src]').forEach(async img => {
+    outputEl.querySelectorAll('img[data-asset-src]').forEach(async img => {
       const assetRel = img.getAttribute('data-asset-src');
       if (!assetRel || assetRel.startsWith('http') || assetRel.startsWith('data:')) return;
       const cached = this.imageAssetCache.get(assetRel) || this.browserAssets[assetRel];
@@ -3829,34 +4110,51 @@ class ZenApp {
     });
 
     // Attach click & middle-click events to rendered wikilinks
-    this.markdownOutput.querySelectorAll('.wikilink').forEach(el => {
+    outputEl.querySelectorAll('.wikilink').forEach(el => {
       el.addEventListener('click', e => {
         const target = el.getAttribute('data-target');
-        this.openNote(target, { newTab: e.ctrlKey || e.metaKey });
+        if (isSecondary) {
+          this.openSplitNoteByTarget(target, { newTab: e.ctrlKey || e.metaKey });
+        } else {
+          this.openNote(target, { newTab: e.ctrlKey || e.metaKey });
+        }
       });
       el.addEventListener('auxclick', e => {
         if (e.button === 1) {
           e.preventDefault();
           const target = el.getAttribute('data-target');
-          this.openNote(target, { newTab: true });
+          if (isSecondary) {
+            this.openSplitNoteByTarget(target, { newTab: true });
+          } else {
+            this.openNote(target, { newTab: true });
+          }
         }
       });
     });
 
+    // Attach click events to external http(s) links
+    outputEl.querySelectorAll('.md-link').forEach(el => {
+      el.addEventListener('click', e => {
+        e.preventDefault();
+        const url = el.getAttribute('data-external-url');
+        if (url) this.openExternalUrl(url);
+      });
+    });
+
     // Attach change events to rendered task checkboxes (with instant progress bar animation)
-    this.markdownOutput.querySelectorAll('.task-checkbox').forEach(checkbox => {
+    outputEl.querySelectorAll('.task-checkbox').forEach(checkbox => {
       checkbox.addEventListener('change', e => {
         const idx = parseInt(e.target.getAttribute('data-task-index'), 10);
         if (!Number.isNaN(idx)) {
-          this.toggleTaskCheckbox(idx, e.target);
+          this.toggleTaskCheckbox(idx, e.target, noteKey);
         }
       });
     });
   }
 
-  toggleTaskCheckbox(targetIndex, checkboxEl = null) {
-    if (!this.activeNote || !this.notes[this.activeNote]) return;
-    const raw = this.notes[this.activeNote].content;
+  toggleTaskCheckbox(targetIndex, checkboxEl = null, noteKey = this.activeNote) {
+    if (!noteKey || !this.notes[noteKey]) return;
+    const raw = this.notes[noteKey].content;
     let currentIndex = 0;
     const updated = raw.replace(/^([ \t]*)- \[([ xX])\] (.*$)/gim, (match, indent, state, text) => {
       if (currentIndex++ === targetIndex) {
@@ -3867,9 +4165,14 @@ class ZenApp {
     });
 
     if (updated !== raw) {
-      this.notes[this.activeNote].content = updated;
-      this.markdownInput.value = updated;
-      this.saveCurrentNote();
+      this.notes[noteKey].content = updated;
+      if (noteKey === this.activeNote && this.markdownInput) {
+        this.markdownInput.value = updated;
+        this.saveCurrentNote();
+      } else if (noteKey === this.splitNote && this.splitEditor) {
+        this.splitEditor.value = updated;
+        this.saveSplitNote();
+      }
 
       // Update UI in-place for smooth animated progress bar without full DOM flicker
       if (checkboxEl) {
@@ -3894,7 +4197,10 @@ class ZenApp {
           return;
         }
       }
-      this.renderMarkdown();
+      if (noteKey === this.activeNote && !this.isEditMode) this.renderMarkdown();
+      if (this.splitActive && noteKey === this.splitNote && this.getPaneNoteMode('secondary', noteKey) === 'view') {
+        this.renderSplitMarkdown();
+      }
     }
   }
 
@@ -3972,14 +4278,14 @@ class ZenApp {
     if (isEdit) {
       this.editorView.classList.remove('hidden');
       this.renderedView.classList.add('hidden');
-      this.modeIcon.textContent = '👁️';
+      this.modeIcon.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
       this.modeText.textContent = 'View';
       if (focusEditor) this.markdownInput.focus();
     } else {
       this.renderMarkdown();
       this.editorView.classList.add('hidden');
       this.renderedView.classList.remove('hidden');
-      this.modeIcon.textContent = '✏️';
+      this.modeIcon.innerHTML = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
       this.modeText.textContent = 'Edit';
     }
   }
@@ -4144,6 +4450,7 @@ class ZenApp {
     this.splitActive = true;
     this.secondaryPane.classList.remove('hidden');
     this.splitResizer?.classList.remove('hidden');
+    this.handleResponsiveSidebars();
 
     if (noteKey === '__blank__') {
       if (!this.splitTabs.includes('__blank__')) this.splitTabs.push('__blank__');
@@ -4219,7 +4526,7 @@ class ZenApp {
             title,
             folderRelPath: folderRelPath || null
           });
-          await this.invoke('save_note', { filePath, content });
+          await this.invoke('save_note', { vaultDir: this.vaultDir, filePath, content });
           this.notes[noteKey] = {
             title,
             filePath,
@@ -4258,6 +4565,7 @@ class ZenApp {
     } else if (this.isTauri && this.notes[noteKey].filePath && !this.pendingSaves.has(noteKey)) {
       try {
         const diskContent = await this.invoke('read_note', {
+          vaultDir: this.vaultDir,
           filePath: this.notes[noteKey].filePath
         });
         this.notes[noteKey].content = diskContent;
@@ -4313,7 +4621,7 @@ class ZenApp {
       const displayTitle = isBlank
         ? 'New Tab'
         : isGraph
-        ? '🕸️ Graph View'
+        ? 'Graph View'
         : note
         ? note.title
         : noteKey.replace(/\.md$/i, '');
@@ -4463,16 +4771,11 @@ class ZenApp {
 
   renderSplitMarkdown() {
     if (!this.splitMarkdownOutput || !this.splitNote || !this.notes[this.splitNote]) return;
-    const savedHtml = this.markdownOutput.innerHTML;
-    const savedVal = this.markdownInput.value;
-    const prevActive = this.activeNote;
-    this.activeNote = this.splitNote;
-    this.markdownInput.value = this.notes[this.splitNote].content;
-    this.renderMarkdown();
-    this.splitMarkdownOutput.innerHTML = this.markdownOutput.innerHTML;
-    this.activeNote = prevActive;
-    this.markdownInput.value = savedVal;
-    this.markdownOutput.innerHTML = savedHtml;
+    this.renderMarkdownInto(
+      this.notes[this.splitNote].content || '',
+      this.splitMarkdownOutput,
+      this.splitNote
+    );
   }
 
   saveSplitNote() {
@@ -4492,9 +4795,7 @@ class ZenApp {
       this.renderPropertiesBar();
     }
     this.updateSplitNoteHeader();
-    this.updateGraphLinks();
-    this.renderRightSidebar();
-    this.renderGlobalTags();
+    this.scheduleVaultRecalc();
     if (this.isTauri && note.filePath) {
       this.scheduleDiskSave(key, note.filePath, content);
     } else {
@@ -5232,7 +5533,7 @@ class ZenApp {
         li.className = `search-item search-item-cmd ${i === 0 ? 'selected' : ''}`;
         li.dataset.cmdId = cmd.id;
         li.innerHTML = `
-          <span class="search-item-title">⌘ ${this.escapeHtml(cmd.label)}</span>
+          <span class="search-item-title"><span class="cmd-badge">CMD</span> ${this.escapeHtml(cmd.label)}</span>
           ${cmd.shortcut ? `<span class="search-item-cmd-shortcut">${this.escapeHtml(cmd.shortcut)}</span>` : ''}
         `;
         li.addEventListener('click', () => {
@@ -5577,6 +5878,28 @@ class ZenApp {
       }
     });
 
+    if (this.isTauri && window.__TAURI__?.window?.getCurrentWindow) {
+      try {
+        const win = window.__TAURI__.window.getCurrentWindow();
+        win.onCloseRequested(async event => {
+          if (this._isClosingWindow) return;
+          if (this.pendingSaves.size > 0 || this.saveTimers.size > 0) {
+            event.preventDefault();
+            this._isClosingWindow = true;
+            try {
+              await this.flushAllSaves();
+            } finally {
+              win.close();
+            }
+          }
+        });
+      } catch (err) {
+        console.warn('Could not attach Tauri onCloseRequested handler:', err);
+      }
+    }
+
+    window.addEventListener('resize', () => this.handleResponsiveSidebars());
+
     // Pane Focus Tracking
     this.primaryPane?.addEventListener('mousedown', () => this.setFocusedPane('primary'));
     this.primaryPane?.addEventListener('focusin', () => this.setFocusedPane('primary'));
@@ -5675,8 +5998,19 @@ class ZenApp {
     this.graphDistSlider?.addEventListener('input', e => {
       this.graph?.setPhysicsParams({ linkDistance: parseInt(e.target.value, 10) });
     });
+    this.graphCenterSlider?.addEventListener('input', e => {
+      this.graph?.setPhysicsParams({ centerForce: parseFloat(e.target.value) });
+    });
+    this.graphFadeSlider?.addEventListener('input', e => {
+      this.graph?.setPhysicsParams({ textFadeThreshold: parseFloat(e.target.value) });
+    });
     this.graphFitBtn?.addEventListener('click', () => {
       this.graph?.zoomToFit();
+    });
+    this.graphSettingsBtn?.addEventListener('click', e => {
+      e.stopPropagation();
+      const open = this.graphSettingsPopover?.classList.toggle('hidden') === false;
+      this.graphSettingsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
     });
 
     document.getElementById('split-close-graph-btn')?.addEventListener('click', () => {
@@ -5701,8 +6035,42 @@ class ZenApp {
     this.splitGraphDistSlider?.addEventListener('input', e => {
       this.splitGraph?.setPhysicsParams({ linkDistance: parseInt(e.target.value, 10) });
     });
+    this.splitGraphCenterSlider?.addEventListener('input', e => {
+      this.splitGraph?.setPhysicsParams({ centerForce: parseFloat(e.target.value) });
+    });
+    this.splitGraphFadeSlider?.addEventListener('input', e => {
+      this.splitGraph?.setPhysicsParams({ textFadeThreshold: parseFloat(e.target.value) });
+    });
     this.splitGraphFitBtn?.addEventListener('click', () => {
       this.splitGraph?.zoomToFit();
+    });
+    this.splitGraphSettingsBtn?.addEventListener('click', e => {
+      e.stopPropagation();
+      const open = this.splitGraphSettingsPopover?.classList.toggle('hidden') === false;
+      this.splitGraphSettingsBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+
+    document.addEventListener('click', e => {
+      if (
+        this.graphSettingsPopover &&
+        !this.graphSettingsPopover.classList.contains('hidden') &&
+        !this.graphSettingsPopover.contains(e.target) &&
+        e.target !== this.graphSettingsBtn &&
+        !this.graphSettingsBtn?.contains(e.target)
+      ) {
+        this.graphSettingsPopover.classList.add('hidden');
+        this.graphSettingsBtn?.setAttribute('aria-expanded', 'false');
+      }
+      if (
+        this.splitGraphSettingsPopover &&
+        !this.splitGraphSettingsPopover.classList.contains('hidden') &&
+        !this.splitGraphSettingsPopover.contains(e.target) &&
+        e.target !== this.splitGraphSettingsBtn &&
+        !this.splitGraphSettingsBtn?.contains(e.target)
+      ) {
+        this.splitGraphSettingsPopover.classList.add('hidden');
+        this.splitGraphSettingsBtn?.setAttribute('aria-expanded', 'false');
+      }
     });
 
     // Find & Replace Bar Wiring (Primary & Secondary)
