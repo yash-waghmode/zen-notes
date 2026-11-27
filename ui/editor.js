@@ -1,0 +1,854 @@
+// Zen Notes - Lightweight Live Preview Markdown Editor (Zero build steps)
+// Designed for low-overhead performance on dual-core hardware (Celeron N4020).
+
+class LivePreviewEditor {
+  constructor(containerEl, options = {}) {
+    this.el = containerEl;
+    this.onInput = options.onInput || null;
+    this.onOpenWikilink = options.onOpenWikilink || null;
+
+    this._content = '';
+    this._lines = [''];
+    this._blockStates = [{ type: 'normal' }];
+    this._activeStartLine = -1;
+    this._activeEndLine = -1;
+    this._isSyncing = false;
+    this._isComposing = false;
+
+    // Lightweight Undo/Redo history
+    this._history = [];
+    this._historyIndex = -1;
+    this._lastHistoryTime = 0;
+
+    this._initDOM();
+    this._initEvents();
+  }
+
+  _initDOM() {
+    this.el.setAttribute('contenteditable', 'true');
+    this.el.setAttribute('spellcheck', 'false');
+    this.el.setAttribute('role', 'textbox');
+    this.el.setAttribute('aria-multiline', 'true');
+    if (!this.el.classList.contains('lp-editor')) {
+      this.el.classList.add('lp-editor');
+    }
+  }
+
+  get value() {
+    return this._content;
+  }
+
+  set value(newText) {
+    const normalized = (newText || '').replace(/\r\n/g, '\n');
+    this._content = normalized;
+    this._lines = normalized.split('\n');
+    this._blockStates = this._computeBlockStates(this._lines);
+    this._activeStartLine = -1;
+    this._activeEndLine = -1;
+    this._resetHistory(normalized);
+    this._renderAllLines();
+  }
+
+  focus() {
+    this.el.focus();
+    this._updateActiveLinesFromSelection();
+  }
+
+  _resetHistory(content) {
+    this._history = [{ content, start: 0, end: 0 }];
+    this._historyIndex = 0;
+    this._lastHistoryTime = Date.now();
+  }
+
+  _pushHistory(content, start, end, force = false) {
+    const now = Date.now();
+    // Truncate redo branch if we edited after undo
+    if (this._historyIndex < this._history.length - 1) {
+      this._history = this._history.slice(0, this._historyIndex + 1);
+    }
+
+    const current = this._history[this._historyIndex];
+    if (current && current.content === content) return;
+
+    const shouldCoalesce =
+      !force &&
+      current &&
+      now - this._lastHistoryTime < 450 &&
+      Math.abs(content.length - current.content.length) <= 2 &&
+      !content.slice(Math.max(0, start - 1), start + 1).includes('\n');
+
+    if (shouldCoalesce) {
+      this._history[this._historyIndex] = { content, start, end };
+    } else {
+      this._history.push({ content, start, end });
+      if (this._history.length > 100) {
+        this._history.shift();
+      }
+      this._historyIndex = this._history.length - 1;
+    }
+    this._lastHistoryTime = now;
+  }
+
+  undo() {
+    if (this._historyIndex <= 0) return;
+    this._historyIndex--;
+    const snap = this._history[this._historyIndex];
+    this._applySnapshot(snap);
+  }
+
+  redo() {
+    if (this._historyIndex >= this._history.length - 1) return;
+    this._historyIndex++;
+    const snap = this._history[this._historyIndex];
+    this._applySnapshot(snap);
+  }
+
+  _applySnapshot(snap) {
+    this._isSyncing = true;
+    this._content = snap.content;
+    this._lines = snap.content.split('\n');
+    this._blockStates = this._computeBlockStates(this._lines);
+
+    const { line: startLine } = this._globalToLineCol(snap.start);
+    const { line: endLine } = this._globalToLineCol(snap.end);
+    this._activeStartLine = Math.min(startLine, endLine);
+    this._activeEndLine = Math.max(startLine, endLine);
+
+    this._renderAllLines();
+    this.setSelectionOffsets(snap.start, snap.end);
+    this._isSyncing = false;
+    this._emitInput();
+  }
+
+  _emitInput() {
+    if (this.onInput) {
+      this.onInput(this._content);
+    }
+  }
+
+  // Compute fenced code block state in a single O(N) pass
+  _computeBlockStates(lines) {
+    const states = new Array(lines.length);
+    let inCode = false;
+    let lang = '';
+
+    for (let i = 0; i < lines.length; i++) {
+      const trimmed = lines[i].trimStart();
+      if (trimmed.startsWith('```')) {
+        if (!inCode) {
+          inCode = true;
+          lang = trimmed.slice(3).trim();
+          states[i] = { type: 'code-fence-open', lang };
+        } else {
+          inCode = false;
+          states[i] = { type: 'code-fence-close', lang };
+          lang = '';
+        }
+      } else if (inCode) {
+        states[i] = { type: 'code-body', lang };
+      } else {
+        states[i] = { type: 'normal' };
+      }
+    }
+    return states;
+  }
+
+  _isLineActive(index) {
+    return index >= this._activeStartLine && index <= this._activeEndLine;
+  }
+
+  _renderAllLines() {
+    const frag = document.createDocumentFragment();
+    for (let i = 0; i < this._lines.length; i++) {
+      frag.appendChild(this._createLineElement(i));
+    }
+    this.el.innerHTML = '';
+    this.el.appendChild(frag);
+    this._updateEmptyClass();
+  }
+
+  _updateEmptyClass() {
+    if (this._content.length === 0) {
+      this.el.classList.add('is-empty');
+    } else {
+      this.el.classList.remove('is-empty');
+    }
+  }
+
+  _createLineElement(index) {
+    const div = document.createElement('div');
+    this._populateLineElement(div, index);
+    return div;
+  }
+
+  _populateLineElement(div, index) {
+    const raw = this._lines[index] ?? '';
+    const state = this._blockStates[index] || { type: 'normal' };
+    const isActive = this._isLineActive(index);
+
+    div.className = 'lp-line';
+    div.dataset.line = String(index);
+    if (isActive) {
+      div.classList.add('lp-line-active');
+    }
+
+    // Fenced Code Block lines
+    if (state.type === 'code-fence-open') {
+      div.classList.add('lp-code-fence', 'lp-code-fence-open');
+      if (state.lang) div.dataset.lang = state.lang;
+      else delete div.dataset.lang;
+      if (raw.length === 0) {
+        div.innerHTML = '<br>';
+      } else {
+        const match = raw.match(/^(\s*```)(.*)$/);
+        if (match) {
+          const [, ticks, rest] = match;
+          div.innerHTML = `<span class="lp-syntax">${this._escapeHtml(ticks)}</span><span class="lp-code-lang">${this._escapeHtml(rest)}</span>`;
+        } else {
+          div.textContent = raw;
+        }
+      }
+      return;
+    }
+
+    if (state.type === 'code-fence-close') {
+      div.classList.add('lp-code-fence', 'lp-code-fence-close');
+      delete div.dataset.lang;
+      div.innerHTML = `<span class="lp-syntax">${this._escapeHtml(raw)}</span>`;
+      return;
+    }
+
+    if (state.type === 'code-body') {
+      div.classList.add('lp-code-body');
+      delete div.dataset.lang;
+      if (raw.length === 0) {
+        div.innerHTML = '<br>';
+      } else {
+        div.textContent = raw;
+      }
+      return;
+    }
+
+    delete div.dataset.lang;
+
+    if (raw.length === 0) {
+      div.innerHTML = '<br>';
+      return;
+    }
+
+    // Headings: # through ######
+    const headingMatch = raw.match(/^(#{1,6})(\s+)(.*)$/);
+    if (headingMatch) {
+      const [, hashes, space, body] = headingMatch;
+      const level = hashes.length;
+      div.classList.add('lp-heading', `lp-h${level}`);
+      div.innerHTML =
+        `<span class="lp-syntax lp-heading-mark">${this._escapeHtml(hashes + space)}</span>` +
+        this._renderInlineMarkdown(body);
+      return;
+    }
+
+    // Blockquote: > text
+    const quoteMatch = raw.match(/^(\s*>\s?)(.*)$/);
+    if (quoteMatch) {
+      const [, prefix, body] = quoteMatch;
+      div.classList.add('lp-blockquote');
+      div.innerHTML =
+        `<span class="lp-syntax lp-quote-mark">${this._escapeHtml(prefix)}</span>` +
+        this._renderInlineMarkdown(body);
+      return;
+    }
+
+    // Task list item: - [ ] text or - [x] text
+    const taskMatch = raw.match(/^([ \t]*-\s+\[)([ xX])(\]\s+)(.*)$/);
+    if (taskMatch) {
+      const [, pre, checkChar, post, body] = taskMatch;
+      const isChecked = checkChar.toLowerCase() === 'x';
+      div.classList.add('lp-task-line');
+      if (isChecked) div.classList.add('lp-task-checked');
+      div.innerHTML =
+        `<span class="lp-task-prefix" data-checked="${isChecked}"><span class="lp-syntax">${this._escapeHtml(pre + checkChar + post)}</span></span>` +
+        `<span class="lp-task-body">${this._renderInlineMarkdown(body)}</span>`;
+      return;
+    }
+
+    // Unordered list item: - text or * text
+    const listMatch = raw.match(/^([ \t]*)([-*+])(\s+)(.*)$/);
+    if (listMatch) {
+      const [, indent, bullet, space, body] = listMatch;
+      div.classList.add('lp-list-line');
+      div.innerHTML =
+        `<span class="lp-list-indent">${this._escapeHtml(indent)}</span>` +
+        `<span class="lp-list-bullet"><span class="lp-syntax">${this._escapeHtml(bullet + space)}</span></span>` +
+        this._renderInlineMarkdown(body);
+      return;
+    }
+
+    // Horizontal rule: --- or ***
+    if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(raw)) {
+      div.classList.add('lp-hr');
+      div.innerHTML = `<span class="lp-syntax">${this._escapeHtml(raw)}</span>`;
+      return;
+    }
+
+    // Standard paragraph line
+    div.innerHTML = this._renderInlineMarkdown(raw);
+  }
+
+  // Inline markdown tokenizer: preserves exact character-for-character textContent!
+  _renderInlineMarkdown(text) {
+    if (!text) return '';
+
+    // Tokenize in order of precedence:
+    // 1. Inline code `...`
+    // 2. Wikilinks [[...]]
+    // 3. Bold+Italic ***...***
+    // 4. Bold **...** or __...__
+    // 5. Italic *...* or _..._ (not inside words for _)
+    // 6. Hashtags #tag
+    const tokenRegex =
+      /(`[^`]+`)|(\[\[[^\]]+\]\])|(\*\*\*[^*]+?\*\*\*)|(\*\*[^*]+?\*\*|__[^_]+?__)|(\*[^*\s][^*]*?\*|\*[^*\s]\*|(?:^|(?<=\s))_[^_\s][^_]*?_(?=\s|$|[.,!?;:]))|((?:^|(?<=\s))#[a-zA-Z0-9_\-]+)/g;
+
+    let result = '';
+    let lastIndex = 0;
+    let match;
+
+    while ((match = tokenRegex.exec(text)) !== null) {
+      if (match.index > lastIndex) {
+        result += this._escapeHtml(text.slice(lastIndex, match.index));
+      }
+
+      const full = match[0];
+
+      if (match[1]) {
+        // Inline code: `code`
+        const inner = full.slice(1, -1);
+        result +=
+          `<span class="lp-inline-code">` +
+          `<span class="lp-syntax">\`</span>` +
+          `${this._escapeHtml(inner)}` +
+          `<span class="lp-syntax">\`</span>` +
+          `</span>`;
+      } else if (match[2]) {
+        // Wikilink: [[target]] or [[target|alias]]
+        const inner = full.slice(2, -2);
+        const pipeIdx = inner.indexOf('|');
+        if (pipeIdx !== -1) {
+          const target = inner.slice(0, pipeIdx);
+          const alias = inner.slice(pipeIdx + 1);
+          result +=
+            `<span class="lp-wikilink" data-target="${this._escapeAttr(target.trim())}">` +
+            `<span class="lp-syntax">[[${this._escapeHtml(target)}|</span>` +
+            `<span class="lp-wikilink-text">${this._escapeHtml(alias)}</span>` +
+            `<span class="lp-syntax">]]</span>` +
+            `</span>`;
+        } else {
+          result +=
+            `<span class="lp-wikilink" data-target="${this._escapeAttr(inner.trim())}">` +
+            `<span class="lp-syntax">[[</span>` +
+            `<span class="lp-wikilink-text">${this._escapeHtml(inner)}</span>` +
+            `<span class="lp-syntax">]]</span>` +
+            `</span>`;
+        }
+      } else if (match[3]) {
+        // Bold + Italic: ***text***
+        const inner = full.slice(3, -3);
+        result +=
+          `<span class="lp-bold lp-italic">` +
+          `<span class="lp-syntax">***</span>` +
+          `${this._renderInlineMarkdown(inner)}` +
+          `<span class="lp-syntax">***</span>` +
+          `</span>`;
+      } else if (match[4]) {
+        // Bold: **text** or __text__
+        const marker = full.slice(0, 2);
+        const inner = full.slice(2, -2);
+        result +=
+          `<span class="lp-bold">` +
+          `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
+          `${this._renderInlineMarkdown(inner)}` +
+          `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
+          `</span>`;
+      } else if (match[5]) {
+        // Italic: *text* or _text_
+        const marker = full[0];
+        const inner = full.slice(1, -1);
+        result +=
+          `<span class="lp-italic">` +
+          `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
+          `${this._renderInlineMarkdown(inner)}` +
+          `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
+          `</span>`;
+      } else if (match[6]) {
+        // Hashtag: #tag
+        result += `<span class="lp-tag">${this._escapeHtml(full)}</span>`;
+      }
+
+      lastIndex = tokenRegex.lastIndex;
+    }
+
+    if (lastIndex < text.length) {
+      result += this._escapeHtml(text.slice(lastIndex));
+    }
+
+    return result;
+  }
+
+  _escapeHtml(str) {
+    return str
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;');
+  }
+
+  _escapeAttr(str) {
+    return this._escapeHtml(str).replace(/"/g, '&quot;');
+  }
+
+  // --- Selection & Offset Mapping ---
+
+  _globalToLineCol(globalOffset) {
+    let remaining = Math.max(0, globalOffset);
+    for (let i = 0; i < this._lines.length; i++) {
+      const len = this._lines[i].length;
+      if (remaining <= len || i === this._lines.length - 1) {
+        return { line: i, col: Math.min(remaining, len) };
+      }
+      remaining -= len + 1; // +1 for '\n'
+    }
+    return { line: 0, col: 0 };
+  }
+
+  _lineColToGlobal(lineIndex, col) {
+    let offset = 0;
+    const clampedLine = Math.max(0, Math.min(lineIndex, this._lines.length - 1));
+    for (let i = 0; i < clampedLine; i++) {
+      offset += this._lines[i].length + 1;
+    }
+    return offset + Math.max(0, Math.min(col, this._lines[clampedLine].length));
+  }
+
+  _findLineElement(node) {
+    let curr = node;
+    while (curr && curr !== this.el) {
+      if (curr.nodeType === Node.ELEMENT_NODE && curr.classList.contains('lp-line')) {
+        return curr;
+      }
+      curr = curr.parentNode;
+    }
+    return null;
+  }
+
+  _getLineOffsetFromDomPoint(lineEl, targetNode, targetOffset) {
+    if (targetNode === lineEl) {
+      let count = 0;
+      for (let i = 0; i < Math.min(targetOffset, lineEl.childNodes.length); i++) {
+        count += lineEl.childNodes[i].textContent.length;
+      }
+      return count;
+    }
+
+    let total = 0;
+    const walker = document.createTreeWalker(lineEl, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
+    let node;
+    while ((node = walker.nextNode())) {
+      if (node === targetNode) {
+        if (node.nodeType === Node.TEXT_NODE) {
+          return total + targetOffset;
+        }
+        // Element node: sum children before targetOffset
+        let sub = 0;
+        for (let i = 0; i < Math.min(targetOffset, node.childNodes.length); i++) {
+          sub += node.childNodes[i].textContent.length;
+        }
+        return total + sub;
+      }
+      if (node.nodeType === Node.TEXT_NODE) {
+        // Check if targetNode is not an ancestor (TreeWalker visits ancestors before children)
+        total += node.textContent.length;
+      }
+    }
+    return total;
+  }
+
+  getSelectionOffsets() {
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) {
+      return { start: 0, end: 0 };
+    }
+    const range = sel.getRangeAt(0);
+    if (!this.el.contains(range.startContainer) || !this.el.contains(range.endContainer)) {
+      return { start: 0, end: 0 };
+    }
+
+    const start = this._domPointToGlobal(range.startContainer, range.startOffset);
+    const end = range.collapsed ? start : this._domPointToGlobal(range.endContainer, range.endOffset);
+    return { start, end };
+  }
+
+  _domPointToGlobal(node, offset) {
+    if (node === this.el) {
+      const idx = Math.min(offset, this._lines.length - 1);
+      if (offset >= this.el.children.length) {
+        return this._content.length;
+      }
+      return this._lineColToGlobal(idx, 0);
+    }
+
+    const lineEl = this._findLineElement(node);
+    if (!lineEl) return 0;
+
+    const lineIndex = Array.prototype.indexOf.call(this.el.children, lineEl);
+    if (lineIndex === -1) return 0;
+
+    const col = this._getLineOffsetFromDomPoint(lineEl, node, offset);
+    return this._lineColToGlobal(lineIndex, col);
+  }
+
+  setSelectionOffsets(start, end = start) {
+    const sel = window.getSelection();
+    if (!sel) return;
+
+    const startPt = this._globalToDomPoint(start);
+    const endPt = start === end ? startPt : this._globalToDomPoint(end);
+    if (!startPt || !endPt) return;
+
+    const range = document.createRange();
+    range.setStart(startPt.node, startPt.offset);
+    range.setEnd(endPt.node, endPt.offset);
+    sel.removeAllRanges();
+    sel.addRange(range);
+  }
+
+  _globalToDomPoint(globalOffset) {
+    const { line, col } = this._globalToLineCol(globalOffset);
+    const lineEl = this.el.children[line];
+    if (!lineEl) return null;
+
+    const lineText = this._lines[line] || '';
+    if (lineText.length === 0) {
+      return { node: lineEl, offset: 0 };
+    }
+
+    let remaining = col;
+    const walker = document.createTreeWalker(lineEl, NodeFilter.SHOW_TEXT);
+    let textNode;
+    let lastTextNode = null;
+
+    while ((textNode = walker.nextNode())) {
+      lastTextNode = textNode;
+      const len = textNode.textContent.length;
+      if (remaining <= len) {
+        return { node: textNode, offset: remaining };
+      }
+      remaining -= len;
+    }
+
+    if (lastTextNode) {
+      return { node: lastTextNode, offset: lastTextNode.textContent.length };
+    }
+    return { node: lineEl, offset: 0 };
+  }
+
+  // --- Active Line Rule ---
+
+  _updateActiveLinesFromSelection() {
+    if (this._isSyncing || this._isComposing) return;
+    const sel = window.getSelection();
+    if (!sel || sel.rangeCount === 0) return;
+
+    const range = sel.getRangeAt(0);
+    if (!this.el.contains(range.startContainer)) return;
+
+    const startLineEl =
+      range.startContainer === this.el
+        ? this.el.children[Math.min(range.startOffset, this.el.children.length - 1)]
+        : this._findLineElement(range.startContainer);
+    const endLineEl =
+      range.endContainer === this.el
+        ? this.el.children[Math.min(range.endOffset, this.el.children.length - 1)]
+        : this._findLineElement(range.endContainer);
+
+    if (!startLineEl || !endLineEl) return;
+
+    const sIdx = Array.prototype.indexOf.call(this.el.children, startLineEl);
+    const eIdx = Array.prototype.indexOf.call(this.el.children, endLineEl);
+    if (sIdx === -1 || eIdx === -1) return;
+
+    const newStart = Math.min(sIdx, eIdx);
+    const newEnd = Math.max(sIdx, eIdx);
+
+    if (newStart === this._activeStartLine && newEnd === this._activeEndLine) {
+      return;
+    }
+
+    // Save exact raw offsets before re-rendering lines (handles clicking into concealed lines!)
+    const { start, end } = this.getSelectionOffsets();
+
+    const prevStart = this._activeStartLine;
+    const prevEnd = this._activeEndLine;
+
+    this._activeStartLine = newStart;
+    this._activeEndLine = newEnd;
+
+    this._isSyncing = true;
+    // Update previously active lines (conceal syntax)
+    if (prevStart !== -1) {
+      for (let i = prevStart; i <= prevEnd; i++) {
+        if (i < newStart || i > newEnd) {
+          const el = this.el.children[i];
+          if (el) this._populateLineElement(el, i);
+        }
+      }
+    }
+    // Update newly active lines (reveal syntax)
+    for (let i = newStart; i <= newEnd; i++) {
+      if (i < prevStart || i > prevEnd || prevStart === -1) {
+        const el = this.el.children[i];
+        if (el) this._populateLineElement(el, i);
+      }
+    }
+
+    this.setSelectionOffsets(start, end);
+    this._isSyncing = false;
+  }
+
+  _spliceContent(start, end, insertText) {
+    const newContent = this._content.slice(0, start) + insertText + this._content.slice(end);
+    const newCursor = start + insertText.length;
+
+    const prevStates = this._blockStates;
+    this._content = newContent;
+    this._lines = newContent.split('\n');
+    this._blockStates = this._computeBlockStates(this._lines);
+
+    const { line } = this._globalToLineCol(newCursor);
+    this._activeStartLine = line;
+    this._activeEndLine = line;
+
+    this._isSyncing = true;
+    this._renderAllLines();
+    this.setSelectionOffsets(newCursor, newCursor);
+    this._isSyncing = false;
+
+    this._pushHistory(newContent, newCursor, newCursor, insertText.includes('\n'));
+    this._emitInput();
+  }
+
+  _handleDomInput() {
+    if (this._isSyncing || this._isComposing) return;
+
+    const { start, end } = this.getSelectionOffsets();
+
+    // Read lines from DOM
+    const domLines = [];
+    for (let i = 0; i < this.el.children.length; i++) {
+      const child = this.el.children[i];
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        domLines.push(child.textContent.replace(/\u00A0/g, ' '));
+      }
+    }
+    if (domLines.length === 0) domLines.push('');
+
+    const newContent = domLines.join('\n');
+    if (newContent === this._content) {
+      this._updateActiveLinesFromSelection();
+      return;
+    }
+
+    const lineCountChanged = domLines.length !== this._lines.length;
+    const prevStates = this._blockStates;
+
+    this._content = newContent;
+    this._lines = domLines;
+    this._blockStates = this._computeBlockStates(this._lines);
+
+    const { line: curStartLine } = this._globalToLineCol(start);
+    const { line: curEndLine } = this._globalToLineCol(end);
+    this._activeStartLine = Math.min(curStartLine, curEndLine);
+    this._activeEndLine = Math.max(curStartLine, curEndLine);
+
+    // Check if any code-fence state changed
+    let blockStateChanged = lineCountChanged;
+    if (!blockStateChanged) {
+      for (let i = 0; i < this._blockStates.length; i++) {
+        if (!prevStates[i] || prevStates[i].type !== this._blockStates[i].type) {
+          blockStateChanged = true;
+          break;
+        }
+      }
+    }
+
+    this._isSyncing = true;
+    if (blockStateChanged) {
+      this._renderAllLines();
+    } else {
+      // Fast path: only re-render the active line(s)
+      for (let i = this._activeStartLine; i <= this._activeEndLine; i++) {
+        const el = this.el.children[i];
+        if (el) this._populateLineElement(el, i);
+      }
+      this._updateEmptyClass();
+    }
+    this.setSelectionOffsets(start, end);
+    this._isSyncing = false;
+
+    this._pushHistory(newContent, start, end);
+    this._emitInput();
+  }
+
+  _initEvents() {
+    this.el.addEventListener('compositionstart', () => {
+      this._isComposing = true;
+    });
+
+    this.el.addEventListener('compositionend', () => {
+      this._isComposing = false;
+      this._handleDomInput();
+    });
+
+    this.el.addEventListener('input', () => {
+      this._handleDomInput();
+    });
+
+    this.el.addEventListener('keydown', e => {
+      // Undo / Redo
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        if (e.key.toLowerCase() === 'z') {
+          e.preventDefault();
+          if (e.shiftKey) {
+            this.redo();
+          } else {
+            this.undo();
+          }
+          return;
+        }
+        if (e.key.toLowerCase() === 'y') {
+          e.preventDefault();
+          this.redo();
+          return;
+        }
+      }
+
+      // Enter: deterministic newline insertion (avoids contenteditable div/span cloning quirks)
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const { start, end } = this.getSelectionOffsets();
+        this._spliceContent(start, end, '\n');
+        return;
+      }
+
+      // Tab: insert 2 spaces
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const { start, end } = this.getSelectionOffsets();
+        this._spliceContent(start, end, '  ');
+        return;
+      }
+
+      // Backspace / Delete across lines or non-collapsed selection
+      if (e.key === 'Backspace' || e.key === 'Delete') {
+        const { start, end } = this.getSelectionOffsets();
+        if (start !== end) {
+          e.preventDefault();
+          this._spliceContent(start, end, '');
+          return;
+        }
+        if (e.key === 'Backspace' && start > 0) {
+          const { col } = this._globalToLineCol(start);
+          if (col === 0) {
+            e.preventDefault();
+            this._spliceContent(start - 1, start, '');
+            return;
+          }
+        }
+        if (e.key === 'Delete' && start < this._content.length) {
+          const { line, col } = this._globalToLineCol(start);
+          if (col === this._lines[line].length) {
+            e.preventDefault();
+            this._spliceContent(start, start + 1, '');
+            return;
+          }
+        }
+      }
+    });
+
+    // Plain-text paste only
+    this.el.addEventListener('paste', e => {
+      e.preventDefault();
+      const text = (e.clipboardData?.getData('text/plain') || '').replace(/\r\n/g, '\n');
+      const { start, end } = this.getSelectionOffsets();
+      this._spliceContent(start, end, text);
+    });
+
+    // Click handling: wikilinks & task checkboxes in Live Preview
+    this.el.addEventListener('mousedown', e => {
+      const wikilinkEl = e.target.closest('.lp-wikilink');
+      if (wikilinkEl) {
+        const lineEl = this._findLineElement(wikilinkEl);
+        const isLineActive = lineEl && lineEl.classList.contains('lp-line-active');
+        if (!isLineActive || e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          const target = wikilinkEl.dataset.target;
+          if (target && this.onOpenWikilink) {
+            this.onOpenWikilink(target);
+          }
+          return;
+        }
+      }
+
+      const taskPrefixEl = e.target.closest('.lp-task-prefix');
+      if (taskPrefixEl) {
+        const lineEl = this._findLineElement(taskPrefixEl);
+        if (lineEl && !lineEl.classList.contains('lp-line-active')) {
+          e.preventDefault();
+          const lineIdx = Array.prototype.indexOf.call(this.el.children, lineEl);
+          if (lineIdx !== -1) {
+            this._toggleTaskOnLine(lineIdx);
+          }
+        }
+      }
+    });
+
+    // Active Line Rule via selectionchange
+    document.addEventListener('selectionchange', () => {
+      if (document.activeElement === this.el) {
+        this._updateActiveLinesFromSelection();
+      }
+    });
+
+    // Conceal all lines when editor loses focus
+    this.el.addEventListener('blur', () => {
+      if (this._activeStartLine === -1 && this._activeEndLine === -1) return;
+      const prevStart = this._activeStartLine;
+      const prevEnd = this._activeEndLine;
+      this._activeStartLine = -1;
+      this._activeEndLine = -1;
+      this._isSyncing = true;
+      for (let i = prevStart; i <= prevEnd; i++) {
+        const el = this.el.children[i];
+        if (el) this._populateLineElement(el, i);
+      }
+      this._isSyncing = false;
+    });
+  }
+
+  _toggleTaskOnLine(lineIdx) {
+    const raw = this._lines[lineIdx];
+    if (!raw) return;
+    const updated = raw.replace(/^([ \t]*-\s+\[)([ xX])(\]\s+.*)$/, (m, pre, state, rest) => {
+      const next = state.toLowerCase() === 'x' ? ' ' : 'x';
+      return `${pre}${next}${rest}`;
+    });
+    if (updated !== raw) {
+      this._lines[lineIdx] = updated;
+      this._content = this._lines.join('\n');
+      const el = this.el.children[lineIdx];
+      if (el) this._populateLineElement(el, lineIdx);
+      this._pushHistory(this._content, 0, 0, true);
+      this._emitInput();
+    }
+  }
+}
+
+window.LivePreviewEditor = LivePreviewEditor;

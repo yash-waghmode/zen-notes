@@ -1,0 +1,83 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bg-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0d0816"/>
+      <stop offset="55%" stop-color="#050508"/>
+      <stop offset="100%" stop-color="#120924"/>
+    </linearGradient>
+    <linearGradient id="border-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#c084fc" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#7e22ce" stop-opacity="0.25"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.5"/>
+    </linearGradient>
+    <linearGradient id="purple-beam" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#e9d5ff"/>
+      <stop offset="45%" stop-color="#c084fc"/>
+      <stop offset="100%" stop-color="#9333ea"/>
+    </linearGradient>
+    <linearGradient id="purple-bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#a855f7"/>
+      <stop offset="50%" stop-color="#c084fc"/>
+      <stop offset="100%" stop-color="#d8b4fe"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Squircle Base -->
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bg-grad)" stroke="url(#border-grad)" stroke-width="6"/>
+
+  <!-- Subtle Geometric Octagon/Diamond Frame -->
+  <polygon
+    points="256,64 448,256 256,448 64,256"
+    fill="none"
+    stroke="#a855f7"
+    stroke-opacity="0.14"
+    stroke-width="3"
+    stroke-linejoin="round"
+  />
+  <rect
+    x="104" y="104" width="304" height="304" rx="28"
+    fill="none"
+    stroke="#c084fc"
+    stroke-opacity="0.10"
+    stroke-width="2"
+  />
+
+  <!-- Crisp Geometric Z Emblem -->
+  <!-- Diagonal Stroke -->
+  <path
+    d="M 356 156 L 156 356"
+    fill="none"
+    stroke="url(#purple-beam)"
+    stroke-width="40"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+  <!-- Top Bar -->
+  <path
+    d="M 156 156 L 356 156"
+    fill="none"
+    stroke="url(#purple-bar)"
+    stroke-width="40"
+    stroke-linecap="round"
+  />
+  <!-- Bottom Bar -->
+  <path
+    d="M 156 356 L 356 356"
+    fill="none"
+    stroke="url(#purple-bar)"
+    stroke-width="40"
+    stroke-linecap="round"
+  />
+
+  <!-- Geometric Knowledge-Graph Nodes -->
+  <!-- Top-Left Node -->
+  <circle cx="156" cy="156" r="14" fill="#050508" stroke="#e9d5ff" stroke-width="6"/>
+  <!-- Top-Right Vertex Node -->
+  <circle cx="356" cy="156" r="16" fill="#f3e8ff"/>
+  <!-- Center Graph Node -->
+  <polygon points="256,232 280,256 256,280 232,256" fill="#0d0816" stroke="#e9d5ff" stroke-width="6" stroke-linejoin="round"/>
+  <!-- Bottom-Left Vertex Node -->
+  <circle cx="156" cy="356" r="16" fill="#f3e8ff"/>
+  <!-- Bottom-Right Node -->
+  <circle cx="356" cy="356" r="14" fill="#050508" stroke="#e9d5ff" stroke-width="6"/>
+</svg>

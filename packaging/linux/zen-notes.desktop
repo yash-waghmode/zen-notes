@@ -1,0 +1,13 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Zen Notes
+GenericName=Markdown Knowledge Base
+Comment=Fast, distraction-free, high-contrast local note-taking knowledge base
+Exec=zen-notes %F
+Icon=zen-notes
+Terminal=false
+Categories=Office;TextEditor;Utility;
+Keywords=notes;markdown;knowledge;wiki;graph;zen;
+StartupNotify=true
+StartupWMClass=zen-notes

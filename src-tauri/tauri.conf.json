@@ -1,0 +1,48 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "zen-notes",
+  "mainBinaryName": "zen-notes",
+  "version": "0.1.0",
+  "identifier": "com.yashw.zennotes",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "Zen Notes",
+        "width": 1280,
+        "height": 720,
+        "minWidth": 800,
+        "minHeight": 540,
+        "backgroundColor": "#000000",
+        "decorations": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png"
+    ],
+    "category": "Utility",
+    "shortDescription": "Fast, distraction-free, high-contrast local note-taking knowledge base",
+    "longDescription": "Zen Notes is a lightweight, pitch-black high-contrast local Markdown knowledge base with wikilinks, backlinks, daily notes, and a 2D canvas knowledge graph.",
+    "linux": {
+      "deb": {
+        "depends": []
+      },
+      "appimage": {
+        "bundleMediaFramework": false
+      }
+    }
+  }
+}
