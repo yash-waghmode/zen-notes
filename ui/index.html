@@ -39,6 +39,7 @@
       <button id="theme-toggle-btn" class="icon-btn" title="Switch to Warm Parchment Light Mode">
         <span id="theme-icon">☀️</span>
       </button>
+      <button id="split-toggle-btn" class="icon-btn" title="Toggle Split Pane (Alt+Shift+\)">◫</button>
       <button id="mode-toggle-btn" class="pill-btn" title="Toggle View/Edit Mode (Ctrl+E)">
         <span id="mode-icon">👁️</span>
         <span id="mode-text">View</span>
@@ -90,6 +91,12 @@
         </div>
       </div>
 
+      <!-- Pinned Notes Section -->
+      <div id="pinned-section" class="sidebar-section pinned-section hidden">
+        <div class="section-title">PINNED</div>
+        <ul id="pinned-list" class="tree-list"></ul>
+      </div>
+
       <!-- File Tree Section -->
       <div class="sidebar-section tree-section">
         <div class="tree-header-row">
@@ -136,38 +143,90 @@
         <div id="tabs-container" class="tabs-list">
           <!-- Tab items inserted here -->
         </div>
+        <button id="new-tab-btn" class="new-tab-btn" title="New Blank Tab (Ctrl+T)">+</button>
       </div>
 
-      <!-- Note Header: Breadcrumbs & Dedicated Editable Title -->
+      <!-- Note Header: Breadcrumbs, Dedicated Editable Title & Properties -->
       <div id="note-header" class="note-header">
         <nav id="note-breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
         <input type="text" id="note-title-input" class="note-title-input" placeholder="Note title..." autocomplete="off" spellcheck="false">
+        <div id="note-properties-bar" class="properties-bar"></div>
       </div>
 
-      <!-- Note Workspace -->
+      <!-- Note Workspace (Supports Split Mode) -->
       <div id="content-container">
-        <!-- Live Preview Edit Mode -->
-        <div id="editor-view" class="view-panel">
-          <div id="markdown-editor" class="lp-editor" data-placeholder="Write markdown here... Use [[wikilinks]] and #tags"></div>
-        </div>
+        <div id="primary-pane" class="split-pane">
+          <!-- Live Preview Edit Mode -->
+          <div id="editor-view" class="view-panel">
+            <div id="markdown-editor" class="lp-editor" data-placeholder="Write markdown here... Use [[wikilinks]], / commands, and #tags"></div>
+          </div>
 
-        <!-- Rendered View Mode -->
-        <div id="rendered-view" class="view-panel hidden">
-          <article id="markdown-output" class="markdown-body">
-            <!-- Rendered HTML inserted here -->
-          </article>
-        </div>
+          <!-- Rendered View Mode -->
+          <div id="rendered-view" class="view-panel hidden">
+            <article id="markdown-output" class="markdown-body">
+              <!-- Rendered HTML inserted here -->
+            </article>
+          </div>
 
-        <!-- Graph Mode -->
-        <div id="graph-view-panel" class="view-panel hidden">
-          <div class="graph-toolbar">
-            <span class="graph-title">Interactive Vault Knowledge Graph</span>
-            <div class="graph-toolbar-controls">
-              <input type="text" id="graph-search-input" class="graph-search-input" placeholder="Filter or highlight nodes..." autocomplete="off" spellcheck="false">
-              <button id="close-graph-btn" class="pill-btn small">Close Graph</button>
+          <!-- Blank New-Tab Space -->
+          <div id="blank-tab-view" class="view-panel hidden">
+            <div class="blank-space-card">
+              <h2 class="blank-space-title">Zen Notes</h2>
+              <p class="blank-space-sub">Open a note, start writing, or explore your knowledge graph.</p>
+              <div class="blank-space-actions">
+                <button id="blank-new-note-btn" class="pill-btn primary">+ New Note (Ctrl+N)</button>
+                <button id="blank-daily-btn" class="pill-btn">📅 Today's Daily Note</button>
+                <button id="blank-graph-btn" class="pill-btn">🕸️ Open Graph View</button>
+                <button id="blank-search-btn" class="pill-btn">🔍 Search Vault (Ctrl+O)</button>
+              </div>
+              <div id="blank-recent-section" class="blank-recent-section">
+                <div class="section-title">RECENT & PINNED</div>
+                <div id="blank-recent-list" class="blank-recent-list"></div>
+              </div>
             </div>
           </div>
-          <canvas id="graph-canvas"></canvas>
+
+          <!-- Graph Mode -->
+          <div id="graph-view-panel" class="view-panel hidden">
+            <div class="graph-toolbar">
+              <span class="graph-title">Knowledge Graph</span>
+              <div class="graph-toolbar-controls">
+                <label class="graph-check-label" title="Show isolated notes">
+                  <input type="checkbox" id="graph-orphans-toggle" checked> Orphans
+                </label>
+                <label class="graph-slider-label" title="Repulsion force">
+                  Repel <input type="range" id="graph-repel-slider" min="0.4" max="2.4" step="0.1" value="1.0">
+                </label>
+                <label class="graph-slider-label" title="Link distance">
+                  Dist <input type="range" id="graph-dist-slider" min="90" max="320" step="10" value="185">
+                </label>
+                <button id="graph-fit-btn" class="pill-btn small" title="Zoom to Fit">Fit</button>
+                <input type="text" id="graph-search-input" class="graph-search-input" placeholder="Filter nodes..." autocomplete="off" spellcheck="false">
+                <button id="close-graph-btn" class="pill-btn small">Close</button>
+              </div>
+            </div>
+            <canvas id="graph-canvas"></canvas>
+          </div>
+        </div>
+
+        <div id="split-resizer" class="sidebar-resizer hidden" title="Drag to resize split pane"></div>
+
+        <div id="secondary-pane" class="split-pane secondary-pane hidden">
+          <div class="split-pane-header">
+            <select id="split-note-select" class="split-note-select" title="Choose note for split pane"></select>
+            <div class="split-pane-actions">
+              <button id="split-mode-btn" class="pill-btn small" title="Toggle Split Pane View/Edit">View</button>
+              <button id="split-close-btn" class="toolbar-icon-btn" title="Close Split Pane">×</button>
+            </div>
+          </div>
+          <div class="split-pane-body">
+            <div id="split-editor-view" class="view-panel">
+              <div id="split-markdown-editor" class="lp-editor" data-placeholder="Split pane editor..."></div>
+            </div>
+            <div id="split-rendered-view" class="view-panel hidden">
+              <article id="split-markdown-output" class="markdown-body"></article>
+            </div>
+          </div>
         </div>
       </div>
 
@@ -212,6 +271,13 @@
           <div class="section-title">BACKLINKS</div>
           <ul id="backlinks-list" class="links-list">
             <li class="empty-state">No notes link here</li>
+          </ul>
+        </div>
+
+        <div class="sidebar-section">
+          <div class="section-title">UNLINKED MENTIONS</div>
+          <ul id="unlinked-mentions-list" class="links-list">
+            <li class="empty-state">No unlinked mentions</li>
           </ul>
         </div>
 

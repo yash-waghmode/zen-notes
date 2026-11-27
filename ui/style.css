@@ -707,8 +707,11 @@ button:hover {
 /* Content Container */
 #content-container {
   flex: 1;
+  display: flex;
+  flex-direction: row;
   position: relative;
   overflow: hidden;
+  min-height: 0;
 }
 
 .view-panel {
@@ -2006,4 +2009,317 @@ button:hover {
   border-radius: 6px;
   border: 1px solid var(--border-strong);
   margin: 0.9em 0;
+}
+
+
+/* ==========================================================================
+   Zen Notes v0.5 Additions
+   ========================================================================== */
+
+/* Split Mode Panes */
+.split-pane {
+  flex: 1;
+  position: relative;
+  min-width: 240px;
+  height: 100%;
+  overflow: hidden;
+}
+
+.secondary-pane {
+  display: flex;
+  flex-direction: column;
+  border-left: 1px solid var(--border-subtle);
+  background: var(--bg-pitch);
+}
+
+.secondary-pane.hidden {
+  display: none !important;
+}
+
+.split-pane-header {
+  height: 34px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  background: var(--bg-surface);
+  border-bottom: 1px solid var(--border-subtle);
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.split-note-select {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-surface-elevated);
+  color: var(--text-pure);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  font-size: 12.5px;
+  font-weight: 600;
+  padding: 3px 8px;
+  outline: none;
+}
+
+.split-pane-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.split-pane-body {
+  flex: 1;
+  position: relative;
+  overflow: hidden;
+}
+
+/* + New Blank Tab Button & Tab Drag-and-Drop */
+.new-tab-btn {
+  height: 100%;
+  min-width: 34px;
+  padding: 0 10px;
+  border-radius: 0;
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--text-muted);
+  border-right: 1px solid var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.new-tab-btn:hover {
+  background: var(--bg-hover);
+  color: var(--accent-purple);
+}
+
+.tab.tab-dragging {
+  opacity: 0.45;
+}
+
+.tab.tab-drop-before {
+  box-shadow: inset 3px 0 0 var(--accent-purple);
+}
+
+.tab.tab-drop-after {
+  box-shadow: inset -3px 0 0 var(--accent-purple);
+}
+
+/* Blank New-Tab Space */
+.blank-space-card {
+  max-width: 600px;
+  margin: 48px auto;
+  padding: 28px 32px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 10px;
+  text-align: center;
+}
+
+.blank-space-title {
+  font-size: 24px;
+  font-weight: 800;
+  color: var(--text-pure);
+  margin-bottom: 6px;
+}
+
+.blank-space-sub {
+  font-size: 14px;
+  color: var(--text-muted);
+  margin-bottom: 20px;
+}
+
+.blank-space-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-bottom: 24px;
+}
+
+.blank-recent-section {
+  text-align: left;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 16px;
+}
+
+.blank-recent-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.blank-recent-chip {
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 5px 11px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.blank-recent-chip:hover {
+  border-color: var(--accent-purple);
+  color: var(--accent-purple);
+}
+
+/* Pinned Section in Left Sidebar */
+.pinned-section {
+  border-bottom: 1px solid var(--border-subtle);
+  padding-bottom: 8px;
+}
+
+.pinned-section.hidden {
+  display: none !important;
+}
+
+/* YAML Frontmatter / Properties Bar */
+.properties-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.prop-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 2px 8px;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.prop-key {
+  color: var(--accent-purple);
+  font-weight: 700;
+  font-family: var(--font-mono);
+}
+
+.prop-val {
+  color: var(--text-primary);
+}
+
+.prop-del {
+  color: var(--text-faint);
+  font-size: 12px;
+  padding: 0 2px;
+  cursor: pointer;
+}
+
+.prop-del:hover {
+  color: var(--accent-amber);
+}
+
+.prop-add-btn {
+  font-size: 11.5px;
+  color: var(--text-faint);
+  padding: 2px 7px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 5px;
+}
+
+.prop-add-btn:hover {
+  color: var(--accent-purple);
+  border-color: var(--accent-purple);
+}
+
+/* Unlinked Mentions in Right Sidebar */
+.unlinked-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 5px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+}
+
+.unlinked-item:hover {
+  background: var(--bg-hover);
+}
+
+.unlinked-title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.unlinked-link-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+  font-weight: 700;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  color: var(--accent-purple);
+  flex-shrink: 0;
+}
+
+.unlinked-link-btn:hover {
+  background: var(--accent-purple);
+  color: var(--bg-pitch);
+}
+
+/* Compact Submenu Context Menu */
+.context-menu-sub-wrap {
+  position: relative;
+}
+
+.context-submenu {
+  display: none;
+  position: absolute;
+  left: 100%;
+  top: -4px;
+  min-width: 190px;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  box-shadow: 0 10px 28px var(--modal-shadow);
+  padding: 5px;
+  z-index: 310;
+}
+
+.context-menu-sub-wrap:hover > .context-submenu {
+  display: block;
+}
+
+/* Ordered List & Inline Image Thumbnails in Live Preview */
+.lp-ol-num {
+  color: var(--accent-purple);
+  font-weight: 700;
+  font-family: var(--font-mono);
+}
+
+.lp-inline-thumb {
+  display: block;
+  max-width: 320px;
+  max-height: 180px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  margin: 6px 0;
+}
+
+/* Graph Toolbar Controls */
+.graph-check-label,
+.graph-slider-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--text-muted);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.graph-slider-label input[type="range"] {
+  width: 68px;
+  accent-color: var(--accent-purple);
 }

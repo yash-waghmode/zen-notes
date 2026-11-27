@@ -18,6 +18,20 @@ class ZenApp {
     }
     this.imageAssetCache = new Map();
     this.browserAssets = {};
+    try {
+      this.pinnedNotes = new Set(JSON.parse(localStorage.getItem('zen_notes_pinned') || '[]'));
+    } catch {
+      this.pinnedNotes = new Set();
+    }
+    try {
+      this.recentNotes = JSON.parse(localStorage.getItem('zen_notes_recent') || '[]');
+    } catch {
+      this.recentNotes = [];
+    }
+    this.splitActive = false;
+    this.splitNote = null;
+    this.splitMode = 'edit';
+    this.splitEditor = null;
     this.graph = null;
 
     this.isTauri = this.detectTauri();
@@ -148,7 +162,8 @@ class ZenApp {
       onInput: () => this.saveCurrentNote(),
       onOpenWikilink: (target, opts) => this.openNote(target, opts),
       getNoteTitles: () => this.getWikilinkSuggestions(),
-      onPasteImage: (file, dataUrl) => this.handlePasteImage(file, dataUrl)
+      onPasteImage: (file, dataUrl) => this.handlePasteImage(file, dataUrl),
+      resolveAssetSrc: src => this.resolveAssetSrcSync(src)
     });
     this.markdownOutput = document.getElementById('markdown-output');
     this.editorView = document.getElementById('editor-view');
@@ -199,6 +214,41 @@ class ZenApp {
     this.modeToggleBtn = document.getElementById('mode-toggle-btn');
     this.modeIcon = document.getElementById('mode-icon');
     this.modeText = document.getElementById('mode-text');
+
+    // v0.5 Elements: Pinned, Properties, Unlinked Mentions, Blank Tab, Split Pane, Graph Controls
+    this.pinnedSectionEl = document.getElementById('pinned-section');
+    this.pinnedListEl = document.getElementById('pinned-list');
+    this.propertiesBarEl = document.getElementById('note-properties-bar');
+    this.unlinkedMentionsEl = document.getElementById('unlinked-mentions-list');
+    this.blankTabView = document.getElementById('blank-tab-view');
+    this.blankRecentListEl = document.getElementById('blank-recent-list');
+    this.newTabBtn = document.getElementById('new-tab-btn');
+
+    this.splitToggleBtn = document.getElementById('split-toggle-btn');
+    this.splitResizer = document.getElementById('split-resizer');
+    this.primaryPane = document.getElementById('primary-pane');
+    this.secondaryPane = document.getElementById('secondary-pane');
+    this.splitNoteSelect = document.getElementById('split-note-select');
+    this.splitModeBtn = document.getElementById('split-mode-btn');
+    this.splitCloseBtn = document.getElementById('split-close-btn');
+    this.splitEditorView = document.getElementById('split-editor-view');
+    this.splitRenderedView = document.getElementById('split-rendered-view');
+    this.splitMarkdownOutput = document.getElementById('split-markdown-output');
+    this.splitEditorContainer = document.getElementById('split-markdown-editor');
+    if (this.splitEditorContainer) {
+      this.splitEditor = new LivePreviewEditor(this.splitEditorContainer, {
+        onInput: () => this.saveSplitNote(),
+        onOpenWikilink: (target, opts) => this.openSplitNoteByTarget(target, opts),
+        getNoteTitles: () => this.getWikilinkSuggestions(),
+        onPasteImage: (file, dataUrl) => this.handlePasteImage(file, dataUrl),
+        resolveAssetSrc: src => this.resolveAssetSrcSync(src)
+      });
+    }
+
+    this.graphOrphansToggle = document.getElementById('graph-orphans-toggle');
+    this.graphRepelSlider = document.getElementById('graph-repel-slider');
+    this.graphDistSlider = document.getElementById('graph-dist-slider');
+    this.graphFitBtn = document.getElementById('graph-fit-btn');
   }
 
   // =========================================================================
@@ -257,6 +307,30 @@ class ZenApp {
 
     setupDrag(this.leftResizer, this.leftSidebar, 'left');
     setupDrag(this.rightResizer, this.rightSidebar, 'right');
+
+    if (this.splitResizer && this.primaryPane && this.secondaryPane) {
+      this.splitResizer.addEventListener('mousedown', e => {
+        e.preventDefault();
+        const startX = e.clientX;
+        const startWidth = this.primaryPane.getBoundingClientRect().width;
+        const containerW = document.getElementById('content-container').getBoundingClientRect().width;
+        this.splitResizer.classList.add('active');
+        document.body.style.cursor = 'col-resize';
+
+        const onMove = moveEvt => {
+          const nextW = Math.max(240, Math.min(containerW - 240, startWidth + (moveEvt.clientX - startX)));
+          this.primaryPane.style.flex = `0 0 ${nextW}px`;
+        };
+        const onUp = () => {
+          document.removeEventListener('mousemove', onMove);
+          document.removeEventListener('mouseup', onUp);
+          this.splitResizer.classList.remove('active');
+          document.body.style.cursor = '';
+        };
+        document.addEventListener('mousemove', onMove);
+        document.addEventListener('mouseup', onUp);
+      });
+    }
   }
 
   toggleLeftSidebar(forceOpen = null) {
@@ -330,10 +404,15 @@ class ZenApp {
       }
     }
 
+    this.restoreWorkspaceSession();
     this.renderCalendar();
     this.renderFileList();
+    this.renderPinnedList();
     this.renderTabs();
-    if (this.openTabs.length > 0) {
+    if (this.activeNote && (this.activeNote === '__blank__' || this.notes[this.activeNote])) {
+      if (this.activeNote === '__blank__') this.openBlankTab({ reuse: false });
+      else this.openNote(this.activeNote, { recordHistory: false });
+    } else if (this.openTabs.length > 0) {
       this.openNote(this.openTabs[0]);
     } else {
       this.renderEmptyEditorState();
@@ -504,13 +583,18 @@ class ZenApp {
     this.activeNote = null;
     this.history = [];
     this.historyIndex = -1;
+    this.restoreWorkspaceSession();
     this.updateNavButtons();
 
     this.renderCalendar();
     this.renderFileList();
+    this.renderPinnedList();
     this.renderTabs();
 
-    if (this.openTabs.length > 0) {
+    if (this.activeNote && (this.activeNote === '__blank__' || this.notes[this.activeNote])) {
+      if (this.activeNote === '__blank__') this.openBlankTab({ reuse: false });
+      else await this.openNote(this.activeNote, { recordHistory: false });
+    } else if (this.openTabs.length > 0) {
       await this.openNote(this.openTabs[0]);
     } else {
       this.renderEmptyEditorState();
@@ -824,6 +908,55 @@ class ZenApp {
   // Metadata, Wikilinks & Outline Parsing
   // =========================================================================
 
+  parseFrontmatter(content) {
+    const normalized = (content || '').replace(/\r\n/g, '\n');
+    const match = normalized.match(/^---\n([\s\S]*?)\n---(?:\n|$)/);
+    if (!match) return { props: {}, bodyStart: 0, hasFrontmatter: false };
+
+    const props = {};
+    const lines = match[1].split('\n');
+    let currentKey = null;
+    for (const line of lines) {
+      const listMatch = line.match(/^\s*-\s+(.+)$/);
+      if (listMatch && currentKey) {
+        if (!Array.isArray(props[currentKey])) props[currentKey] = [];
+        props[currentKey].push(listMatch[1].trim());
+        continue;
+      }
+      const kv = line.match(/^([a-zA-Z0-9_\- ]+):\s*(.*)$/);
+      if (kv) {
+        const k = kv[1].trim();
+        let v = kv[2].trim();
+        currentKey = k;
+        if (v.startsWith('[') && v.endsWith(']')) {
+          props[k] = v
+            .slice(1, -1)
+            .split(',')
+            .map(s => s.trim().replace(/^['"]|['"]$/g, ''))
+            .filter(Boolean);
+        } else {
+          props[k] = v.replace(/^['"]|['"]$/g, '');
+        }
+      }
+    }
+    return { props, bodyStart: match[0].length, hasFrontmatter: true };
+  }
+
+  serializeFrontmatter(props, body) {
+    const entries = Object.entries(props).filter(([k]) => k.trim());
+    if (entries.length === 0) return body;
+    const yamlLines = ['---'];
+    for (const [k, v] of entries) {
+      if (Array.isArray(v)) {
+        yamlLines.push(`${k}: [${v.join(', ')}]`);
+      } else {
+        yamlLines.push(`${k}: ${v}`);
+      }
+    }
+    yamlLines.push('---', '');
+    return yamlLines.join('\n') + body.replace(/^\n+/, '');
+  }
+
   parseMetadata(content) {
     const wikilinkRegex = /\[\[(.*?)\]\]/g;
     const tagRegex = /(?:^|\s)(#[a-zA-Z0-9_\-]+)/g;
@@ -836,12 +969,70 @@ class ZenApp {
     }
 
     const tags = [];
+    const { props } = this.parseFrontmatter(content);
+    if (props.tags) {
+      const fmTags = Array.isArray(props.tags) ? props.tags : String(props.tags).split(/[\s,]+/);
+      for (const rawT of fmTags) {
+        const clean = rawT.trim();
+        if (!clean) continue;
+        const t = clean.startsWith('#') ? clean : `#${clean}`;
+        if (!tags.includes(t)) tags.push(t);
+      }
+    }
+
     while ((match = tagRegex.exec(content)) !== null) {
       const tag = match[1].trim();
       if (!tags.includes(tag)) tags.push(tag);
     }
 
     return { outlinks, tags };
+  }
+
+  getSessionStorageKey() {
+    const scope = this.isTauri && this.vaultDir ? this.vaultDir : 'browser';
+    return `zen_notes_session_${scope}`;
+  }
+
+  saveWorkspaceSession() {
+    try {
+      localStorage.setItem(
+        this.getSessionStorageKey(),
+        JSON.stringify({
+          openTabs: this.openTabs,
+          activeNote: this.activeNote,
+          expandedFolders: Array.from(this.expandedFolders),
+          splitActive: this.splitActive,
+          splitNote: this.splitNote
+        })
+      );
+    } catch (err) {
+      console.warn('Could not save workspace session:', err);
+    }
+  }
+
+  restoreWorkspaceSession() {
+    try {
+      const raw = localStorage.getItem(this.getSessionStorageKey());
+      if (!raw) return;
+      const s = JSON.parse(raw);
+      if (Array.isArray(s.openTabs)) {
+        const valid = s.openTabs.filter(t => t === '__blank__' || Boolean(this.notes[t]));
+        if (valid.length > 0) this.openTabs = valid;
+      }
+      if (s.activeNote && (s.activeNote === '__blank__' || this.notes[s.activeNote])) {
+        this.activeNote = s.activeNote;
+      }
+      if (Array.isArray(s.expandedFolders)) {
+        for (const f of s.expandedFolders) {
+          if (this.folders.has(f)) this.expandedFolders.add(f);
+        }
+      }
+      if (s.splitActive && s.splitNote && this.notes[s.splitNote]) {
+        this.openSplitMode(s.splitNote);
+      }
+    } catch (err) {
+      console.warn('Could not restore workspace session:', err);
+    }
   }
 
   parseHeadings(content) {
@@ -1000,6 +1191,46 @@ class ZenApp {
       }
       return a.title.toLowerCase().localeCompare(b.title.toLowerCase());
     });
+  }
+
+
+  togglePinNote(noteKey) {
+    if (!noteKey || !this.notes[noteKey]) return;
+    if (this.pinnedNotes.has(noteKey)) {
+      this.pinnedNotes.delete(noteKey);
+    } else {
+      this.pinnedNotes.add(noteKey);
+    }
+    localStorage.setItem('zen_notes_pinned', JSON.stringify(Array.from(this.pinnedNotes)));
+    this.renderPinnedList();
+    if (this.activeNote === '__blank__') this.renderBlankTabView();
+  }
+
+  recordRecentNote(noteKey) {
+    if (!noteKey || noteKey === '__blank__' || !this.notes[noteKey]) return;
+    this.recentNotes = [noteKey, ...this.recentNotes.filter(k => k !== noteKey)].slice(0, 8);
+    localStorage.setItem('zen_notes_recent', JSON.stringify(this.recentNotes));
+  }
+
+  renderPinnedList() {
+    if (!this.pinnedSectionEl || !this.pinnedListEl) return;
+    const valid = Array.from(this.pinnedNotes).filter(k => Boolean(this.notes[k]));
+    if (valid.length === 0) {
+      this.pinnedSectionEl.classList.add('hidden');
+      this.pinnedListEl.innerHTML = '';
+      return;
+    }
+    this.pinnedSectionEl.classList.remove('hidden');
+    this.pinnedListEl.innerHTML = '';
+    for (const key of valid) {
+      const note = this.notes[key];
+      const li = document.createElement('li');
+      li.className = `tree-row tree-item ${this.activeNote === key ? 'active' : ''}`;
+      li.title = key;
+      li.innerHTML = `<span class="tree-chevron">📌</span><span class="tree-label">${this.escapeHtml(note.title)}</span>`;
+      li.addEventListener('click', e => this.openNote(key, { newTab: e.ctrlKey || e.metaKey }));
+      this.pinnedListEl.appendChild(li);
+    }
   }
 
   renderFileList() {
@@ -1720,8 +1951,11 @@ class ZenApp {
       const relPath = note?.relPath || noteKey;
       const fullPath = note?.filePath || relPath;
 
+      const isPinned = this.pinnedNotes.has(noteKey);
       items.push(
         { label: '📑 Open in New Tab', onClick: () => this.openNote(noteKey, { newTab: true }) },
+        { label: '◫ Open in Split Pane', onClick: () => this.openSplitMode(noteKey) },
+        { label: isPinned ? '📌 Unpin Note' : '📌 Pin Note', onClick: () => this.togglePinNote(noteKey) },
         { label: '✏️ Rename Note', onClick: () => this.renameNotePrompt(noteKey) },
         { label: '🧬 Duplicate Note', onClick: () => this.duplicateNote(noteKey) },
         { divider: true },
@@ -1774,51 +2008,50 @@ class ZenApp {
         },
         { divider: true },
         {
-          label: '🔗 Insert Wikilink',
-          shortcut: '[[...]]',
-          onClick: () => this.markdownInput.wrapSelection('[[', ']]', '')
+          label: '✏️ Format',
+          shortcut: '▸',
+          submenu: [
+            { label: 'B  Bold', shortcut: 'Ctrl+B', onClick: () => this.markdownInput.wrapSelection('**', '**', 'bold') },
+            { label: 'I  Italic', shortcut: 'Ctrl+I', onClick: () => this.markdownInput.wrapSelection('*', '*', 'italic') },
+            { label: 'S  Strikethrough', onClick: () => this.markdownInput.wrapSelection('~~', '~~', 'text') },
+            { label: '<> Code', onClick: () => this.markdownInput.wrapSelection('`', '`', 'code') }
+          ]
         },
         {
-          label: '📊 Insert Table (3×3)',
-          onClick: () =>
-            this.markdownInput.insertAtCursor(
-              '\n| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n| Cell 1 | Cell 2 | Cell 3 |\n| Cell 4 | Cell 5 | Cell 6 |\n'
-            )
+          label: '¶  Paragraph',
+          shortcut: '▸',
+          submenu: [
+            { label: 'H1  Heading 1', onClick: () => this.markdownInput.applyBlockFormat('h1') },
+            { label: 'H2  Heading 2', onClick: () => this.markdownInput.applyBlockFormat('h2') },
+            { label: 'H3  Heading 3', onClick: () => this.markdownInput.applyBlockFormat('h3') },
+            { label: '•  Bullet List', onClick: () => this.markdownInput.applyBlockFormat('bullet') },
+            { label: '☑  Checklist', onClick: () => this.markdownInput.applyBlockFormat('checklist') },
+            { label: '❝  Blockquote', onClick: () => this.markdownInput.applyBlockFormat('blockquote') },
+            { label: '¶  Plain Paragraph', onClick: () => this.markdownInput.applyBlockFormat('paragraph') }
+          ]
         },
         {
-          label: '⚡ Insert Progress Callout',
-          onClick: () =>
-            this.markdownInput.insertAtCursor(
-              '\n> [!progress]\n- [x] Completed task\n- [ ] Pending task\n- [ ] Another task\n> [!end]\n'
-            )
-        },
-        { divider: true },
-        {
-          label: 'B  Bold',
-          shortcut: 'Ctrl+B',
-          onClick: () => this.markdownInput.wrapSelection('**', '**', 'bold')
-        },
-        {
-          label: 'I  Italic',
-          shortcut: 'Ctrl+I',
-          onClick: () => this.markdownInput.wrapSelection('*', '*', 'italic')
-        },
-        {
-          label: 'S  Strikethrough',
-          onClick: () => this.markdownInput.wrapSelection('~~', '~~', 'text')
-        },
-        {
-          label: '<> Code',
-          onClick: () => this.markdownInput.wrapSelection('`', '`', 'code')
-        },
-        { divider: true },
-        { label: 'H1  Heading 1', onClick: () => this.markdownInput.applyBlockFormat('h1') },
-        { label: 'H2  Heading 2', onClick: () => this.markdownInput.applyBlockFormat('h2') },
-        { label: 'H3  Heading 3', onClick: () => this.markdownInput.applyBlockFormat('h3') },
-        { label: '•  Bullet List', onClick: () => this.markdownInput.applyBlockFormat('bullet') },
-        { label: '☑  Checklist', onClick: () => this.markdownInput.applyBlockFormat('checklist') },
-        { label: '❝  Blockquote', onClick: () => this.markdownInput.applyBlockFormat('blockquote') },
-        { label: '¶  Plain Paragraph', onClick: () => this.markdownInput.applyBlockFormat('paragraph') }
+          label: '➕ Insert',
+          shortcut: '▸',
+          submenu: [
+            { label: '🔗 Wikilink', shortcut: '[[...]]', onClick: () => this.markdownInput.wrapSelection('[[', ']]', '') },
+            {
+              label: '📊 Table (3×3)',
+              onClick: () =>
+                this.markdownInput.insertAtCursor(
+                  '\n| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n| Cell 1 | Cell 2 | Cell 3 |\n| Cell 4 | Cell 5 | Cell 6 |\n'
+                )
+            },
+            {
+              label: '⚡ Progress Callout',
+              onClick: () =>
+                this.markdownInput.insertAtCursor(
+                  '\n> [!progress]\n- [x] Completed task\n- [ ] Pending task\n- [ ] Another task\n> [!end]\n'
+                )
+            },
+            { label: '📅 Today’s Date', onClick: () => this.markdownInput.insertAtCursor(this.getTodayDateString()) }
+          ]
+        }
       );
     }
 
@@ -1840,11 +2073,39 @@ class ZenApp {
         kbd.textContent = item.shortcut;
         btn.appendChild(kbd);
       }
-      btn.addEventListener('click', () => {
-        this.hideContextMenu();
-        item.onClick();
-      });
-      this.contextMenuEl.appendChild(btn);
+      if (Array.isArray(item.submenu)) {
+        const wrap = document.createElement('div');
+        wrap.className = 'context-menu-sub-wrap';
+        wrap.appendChild(btn);
+        const subEl = document.createElement('div');
+        subEl.className = 'context-submenu';
+        for (const sub of item.submenu) {
+          const sBtn = document.createElement('button');
+          sBtn.className = 'context-menu-item';
+          const sLbl = document.createElement('span');
+          sLbl.textContent = sub.label;
+          sBtn.appendChild(sLbl);
+          if (sub.shortcut) {
+            const sKbd = document.createElement('span');
+            sKbd.className = 'context-menu-shortcut';
+            sKbd.textContent = sub.shortcut;
+            sBtn.appendChild(sKbd);
+          }
+          sBtn.addEventListener('click', () => {
+            this.hideContextMenu();
+            sub.onClick();
+          });
+          subEl.appendChild(sBtn);
+        }
+        wrap.appendChild(subEl);
+        this.contextMenuEl.appendChild(wrap);
+      } else {
+        btn.addEventListener('click', () => {
+          this.hideContextMenu();
+          item.onClick();
+        });
+        this.contextMenuEl.appendChild(btn);
+      }
     }
 
     this.contextMenuEl.classList.remove('hidden');
@@ -1923,12 +2184,14 @@ class ZenApp {
 
   renderTabs() {
     this.tabsContainerEl.innerHTML = '';
-    for (const noteKey of this.openTabs) {
-      const note = this.notes[noteKey];
-      const displayTitle = note ? note.title : noteKey.replace(/\.md$/i, '');
+    this.openTabs.forEach((noteKey, idx) => {
+      const isBlank = noteKey === '__blank__';
+      const note = isBlank ? null : this.notes[noteKey];
+      const displayTitle = isBlank ? 'New Tab' : note ? note.title : noteKey.replace(/\.md$/i, '');
       const tab = document.createElement('div');
       tab.className = `tab ${this.activeNote === noteKey ? 'active' : ''}`;
-      tab.title = noteKey;
+      tab.title = isBlank ? 'New Blank Tab' : noteKey;
+      tab.draggable = true;
       tab.innerHTML = `
         <span>${this.escapeHtml(displayTitle)}</span>
         <span class="tab-close" title="Close tab">×</span>
@@ -1937,6 +2200,8 @@ class ZenApp {
       tab.addEventListener('click', e => {
         if (e.target.classList.contains('tab-close')) {
           this.closeTab(noteKey);
+        } else if (isBlank) {
+          this.openBlankTab({ reuse: false });
         } else {
           this.openNote(noteKey, { newTab: true });
         }
@@ -1949,8 +2214,47 @@ class ZenApp {
         }
       });
 
+      tab.addEventListener('dragstart', e => {
+        tab.classList.add('tab-dragging');
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/zen-tab', String(idx));
+      });
+      tab.addEventListener('dragend', () => {
+        tab.classList.remove('tab-dragging');
+        this.tabsContainerEl.querySelectorAll('.tab').forEach(t => {
+          t.classList.remove('tab-drop-before', 'tab-drop-after');
+        });
+      });
+      tab.addEventListener('dragover', e => {
+        if (!e.dataTransfer.types.includes('text/zen-tab')) return;
+        e.preventDefault();
+        const rect = tab.getBoundingClientRect();
+        const isBefore = e.clientX < rect.left + rect.width / 2;
+        tab.classList.toggle('tab-drop-before', isBefore);
+        tab.classList.toggle('tab-drop-after', !isBefore);
+      });
+      tab.addEventListener('dragleave', () => {
+        tab.classList.remove('tab-drop-before', 'tab-drop-after');
+      });
+      tab.addEventListener('drop', e => {
+        const fromRaw = e.dataTransfer.getData('text/zen-tab');
+        if (fromRaw === '') return;
+        e.preventDefault();
+        tab.classList.remove('tab-drop-before', 'tab-drop-after');
+        const fromIdx = parseInt(fromRaw, 10);
+        if (Number.isNaN(fromIdx) || fromIdx === idx) return;
+        const rect = tab.getBoundingClientRect();
+        const isBefore = e.clientX < rect.left + rect.width / 2;
+        const [moved] = this.openTabs.splice(fromIdx, 1);
+        let toIdx = fromIdx < idx ? idx - 1 : idx;
+        if (!isBefore) toIdx++;
+        this.openTabs.splice(toIdx, 0, moved);
+        this.renderTabs();
+        this.saveWorkspaceSession();
+      });
+
       this.tabsContainerEl.appendChild(tab);
-    }
+    });
   }
 
   updateNavButtons() {
@@ -2001,6 +2305,114 @@ class ZenApp {
       }
     }
     this.updateNavButtons();
+  }
+
+
+  openBlankTab({ reuse = false } = {}) {
+    if (!this.openTabs.includes('__blank__')) {
+      if (reuse && this.activeNote && this.openTabs.includes(this.activeNote)) {
+        const idx = this.openTabs.indexOf(this.activeNote);
+        this.openTabs[idx] = '__blank__';
+      } else {
+        this.openTabs.push('__blank__');
+      }
+    }
+    this.activeNote = '__blank__';
+    this.noteHeaderEl?.classList.add('hidden');
+    this.editorView.classList.add('hidden');
+    this.renderedView.classList.add('hidden');
+    this.graphViewPanel.classList.add('hidden');
+    this.blankTabView?.classList.remove('hidden');
+    this.statusFilename.textContent = 'New Tab';
+    this.statusWords.textContent = '0 words';
+    this.statusChars.textContent = '0 chars';
+    this.renderTabs();
+    this.renderBlankTabView();
+    this.renderRightSidebar();
+    this.saveWorkspaceSession();
+  }
+
+  renderBlankTabView() {
+    if (!this.blankRecentListEl) return;
+    this.blankRecentListEl.innerHTML = '';
+    const keys = [
+      ...Array.from(this.pinnedNotes),
+      ...this.recentNotes
+    ].filter((k, i, arr) => arr.indexOf(k) === i && this.notes[k]).slice(0, 8);
+
+    if (keys.length === 0) {
+      this.blankRecentListEl.innerHTML = '<span class="empty-state">No recent notes yet</span>';
+      return;
+    }
+    for (const key of keys) {
+      const note = this.notes[key];
+      const btn = document.createElement('button');
+      btn.className = 'blank-recent-chip';
+      btn.textContent = `${this.pinnedNotes.has(key) ? '📌 ' : ''}${note.title}`;
+      btn.title = key;
+      btn.addEventListener('click', () => this.openNote(key));
+      this.blankRecentListEl.appendChild(btn);
+    }
+  }
+
+  renderPropertiesBar() {
+    if (!this.propertiesBarEl) return;
+    this.propertiesBarEl.innerHTML = '';
+    if (!this.activeNote || !this.notes[this.activeNote]) return;
+    const note = this.notes[this.activeNote];
+    const { props } = this.parseFrontmatter(note.content);
+
+    for (const [k, v] of Object.entries(props)) {
+      const chip = document.createElement('span');
+      chip.className = 'prop-chip';
+      const valText = Array.isArray(v) ? v.join(', ') : String(v);
+      chip.innerHTML = `<span class="prop-key">${this.escapeHtml(k)}:</span> <span class="prop-val">${this.escapeHtml(valText)}</span>`;
+      const del = document.createElement('span');
+      del.className = 'prop-del';
+      del.textContent = '×';
+      del.title = `Remove property "${k}"`;
+      del.addEventListener('click', () => this.removeFrontmatterProperty(k));
+      chip.appendChild(del);
+      this.propertiesBarEl.appendChild(chip);
+    }
+
+    const addBtn = document.createElement('button');
+    addBtn.className = 'prop-add-btn';
+    addBtn.textContent = '+ Property';
+    addBtn.title = 'Add YAML frontmatter property';
+    addBtn.addEventListener('click', () => this.addFrontmatterPropertyPrompt());
+    this.propertiesBarEl.appendChild(addBtn);
+  }
+
+  async addFrontmatterPropertyPrompt() {
+    if (!this.activeNote || !this.notes[this.activeNote]) return;
+    const raw = await this.promptInputModal('Add Property (key: value)', 'e.g. status: in-progress');
+    if (!raw) return;
+    const colonIdx = raw.indexOf(':');
+    const key = (colonIdx === -1 ? raw : raw.slice(0, colonIdx)).trim();
+    const val = (colonIdx === -1 ? '' : raw.slice(colonIdx + 1)).trim();
+    if (!key) return;
+
+    const note = this.notes[this.activeNote];
+    const { props, bodyStart } = this.parseFrontmatter(note.content);
+    props[key] = val;
+    const body = note.content.slice(bodyStart);
+    const nextContent = this.serializeFrontmatter(props, body);
+    this.markdownInput.value = nextContent;
+    this.saveCurrentNote();
+    this.renderPropertiesBar();
+  }
+
+  removeFrontmatterProperty(key) {
+    if (!this.activeNote || !this.notes[this.activeNote]) return;
+    const note = this.notes[this.activeNote];
+    const { props, bodyStart } = this.parseFrontmatter(note.content);
+    delete props[key];
+    const body = note.content.slice(bodyStart);
+    const nextContent = this.serializeFrontmatter(props, body);
+    this.markdownInput.value = nextContent;
+    this.saveCurrentNote();
+    this.renderPropertiesBar();
   }
 
   async openNote(targetOrKey, optionsOrContent = {}) {
@@ -2142,8 +2554,12 @@ class ZenApp {
       this.renderHistoryPanel();
     }
 
+    this.blankTabView?.classList.add('hidden');
+    this.recordRecentNote(noteKey);
+    this.renderPinnedList();
     this.applyModeUI(this.getNoteMode(noteKey), { focusEditor: false });
     this.hideGraph();
+    this.saveWorkspaceSession();
 
     if (lineIndex !== null && lineIndex >= 0) {
       setTimeout(() => {
@@ -2203,6 +2619,7 @@ class ZenApp {
       this.noteTitleInput.value = note.title;
     }
     this.renderBreadcrumbs(note);
+    this.renderPropertiesBar();
   }
 
   renderBreadcrumbs(note) {
@@ -2476,7 +2893,12 @@ class ZenApp {
     this.updateGraphLinks();
     this.renderRightSidebar();
     this.renderGlobalTags();
+    this.renderPropertiesBar();
     this.updateStats();
+    if (this.splitActive && this.splitNote === title && this.splitEditor) {
+      if (this.splitEditor.value !== content) this.splitEditor.value = content;
+      if (this.splitMode === 'view') this.renderSplitMarkdown();
+    }
 
     if (this.isTauri && note.filePath) {
       this.scheduleDiskSave(title, note.filePath, content);
@@ -2836,6 +3258,85 @@ class ZenApp {
         this.noteTagsListEl.appendChild(span);
       }
     }
+
+    if (this.unlinkedMentionsEl) {
+      const mentions = this.findUnlinkedMentions(this.activeNote);
+      this.unlinkedMentionsEl.innerHTML = '';
+      if (mentions.length === 0) {
+        this.unlinkedMentionsEl.innerHTML = '<li class="empty-state">No unlinked mentions</li>';
+      } else {
+        for (const mKey of mentions) {
+          const mNote = this.notes[mKey];
+          const li = document.createElement('li');
+          li.className = 'unlinked-item';
+          const titleSpan = document.createElement('span');
+          titleSpan.className = 'unlinked-title';
+          titleSpan.textContent = mNote.title;
+          titleSpan.title = mKey;
+          titleSpan.addEventListener('click', () => this.openNote(mKey));
+
+          const linkBtn = document.createElement('button');
+          linkBtn.className = 'unlinked-link-btn';
+          linkBtn.textContent = 'Link';
+          linkBtn.addEventListener('click', () => this.linkMentionInNote(mKey, this.activeNote));
+
+          li.append(titleSpan, linkBtn);
+          this.unlinkedMentionsEl.appendChild(li);
+        }
+      }
+    }
+  }
+
+  findUnlinkedMentions(targetKey) {
+    const targetNote = this.notes[targetKey];
+    if (!targetNote || !targetNote.title || targetNote.title.length < 2) return [];
+    const escTitle = this.escapeRegExp(targetNote.title);
+    const mentionRe = new RegExp(`(?<![\[\w#])${escTitle}(?![\]\w])`, 'i');
+    const results = [];
+    for (const [key, note] of Object.entries(this.notes)) {
+      if (key === targetKey) continue;
+      if (targetNote.backlinks.includes(key)) continue;
+      const stripped = (note.content || '').replace(/\[\[[^\]]*\]\]/g, '');
+      if (mentionRe.test(stripped)) {
+        results.push(key);
+      }
+    }
+    return results;
+  }
+
+  async linkMentionInNote(srcKey, targetKey) {
+    const srcNote = this.notes[srcKey];
+    const targetNote = this.notes[targetKey];
+    if (!srcNote || !targetNote) return;
+
+    const escTitle = this.escapeRegExp(targetNote.title);
+    const mentionRe = new RegExp(`(?<![\[\w#])(${escTitle})(?![\]\w])`, 'i');
+    const parts = srcNote.content.split(/(\[\[[^\]]*\]\])/g);
+    let replaced = false;
+    for (let i = 0; i < parts.length; i++) {
+      if (i % 2 === 1) continue; // inside [[...]]
+      if (mentionRe.test(parts[i])) {
+        parts[i] = parts[i].replace(mentionRe, `[[${targetNote.title}]]`);
+        replaced = true;
+        break;
+      }
+    }
+    if (!replaced) return;
+
+    srcNote.content = parts.join('');
+    const { outlinks, tags } = this.parseMetadata(srcNote.content);
+    srcNote.outlinks = outlinks;
+    srcNote.tags = tags;
+
+    if (this.isTauri && srcNote.filePath) {
+      await this.invoke('save_note', { filePath: srcNote.filePath, content: srcNote.content });
+      this.scheduleGitSnapshot(srcNote.title);
+    } else {
+      this.persistBrowserVault();
+    }
+    this.updateGraphLinks();
+    this.renderRightSidebar();
+    if (this.statusTime) this.statusTime.textContent = `Linked in ${srcNote.title}`;
   }
 
   scrollToHeading(heading) {
@@ -3269,8 +3770,140 @@ class ZenApp {
     this.graph.resize();
   }
 
+  resolveAssetSrcSync(src) {
+    if (!src) return '';
+    if (src.startsWith('http') || src.startsWith('data:')) return src;
+    const cached = this.imageAssetCache.get(src) || this.browserAssets[src];
+    if (cached) return cached;
+    if (this.isTauri && this.vaultDir) {
+      this.invoke('read_image_asset', { vaultDir: this.vaultDir, relPath: src })
+        .then(dataUri => {
+          this.imageAssetCache.set(src, dataUri);
+          document.querySelectorAll(`img.lp-inline-thumb[data-asset-src="${CSS.escape(src)}"]`).forEach(img => {
+            img.src = dataUri;
+          });
+        })
+        .catch(() => {});
+    }
+    return '';
+  }
+
+  toggleSplitMode(targetKey = null) {
+    if (this.splitActive && !targetKey) {
+      this.closeSplitMode();
+    } else {
+      const fallback =
+        targetKey ||
+        this.splitNote ||
+        Object.keys(this.notes).find(k => k !== this.activeNote) ||
+        this.activeNote;
+      if (fallback) this.openSplitMode(fallback);
+    }
+  }
+
+  openSplitMode(noteKey) {
+    if (!noteKey || !this.notes[noteKey] || !this.secondaryPane) return;
+    this.splitActive = true;
+    this.splitNote = noteKey;
+    this.secondaryPane.classList.remove('hidden');
+    this.splitResizer?.classList.remove('hidden');
+    this.renderSplitNoteSelect();
+    if (this.splitEditor) {
+      this.splitEditor.value = this.notes[noteKey].content;
+    }
+    this.applySplitModeUI();
+    if (this.graph && !this.graphViewPanel.classList.contains('hidden')) {
+      this.graph.resize();
+    }
+    this.saveWorkspaceSession();
+  }
+
+  closeSplitMode() {
+    this.splitActive = false;
+    this.secondaryPane?.classList.add('hidden');
+    this.splitResizer?.classList.add('hidden');
+    if (this.primaryPane) this.primaryPane.style.flex = '1';
+    if (this.graph && !this.graphViewPanel.classList.contains('hidden')) {
+      this.graph.resize();
+    }
+    this.saveWorkspaceSession();
+  }
+
+  renderSplitNoteSelect() {
+    if (!this.splitNoteSelect) return;
+    this.splitNoteSelect.innerHTML = '';
+    for (const [key, note] of Object.entries(this.notes)) {
+      const opt = document.createElement('option');
+      opt.value = key;
+      opt.textContent = note.folder ? `${note.folder}/${note.title}` : note.title;
+      if (key === this.splitNote) opt.selected = true;
+      this.splitNoteSelect.appendChild(opt);
+    }
+  }
+
+  applySplitModeUI() {
+    if (this.splitMode === 'view') {
+      this.renderSplitMarkdown();
+      this.splitEditorView?.classList.add('hidden');
+      this.splitRenderedView?.classList.remove('hidden');
+      if (this.splitModeBtn) this.splitModeBtn.textContent = 'Edit';
+    } else {
+      this.splitEditorView?.classList.remove('hidden');
+      this.splitRenderedView?.classList.add('hidden');
+      if (this.splitModeBtn) this.splitModeBtn.textContent = 'View';
+    }
+  }
+
+  renderSplitMarkdown() {
+    if (!this.splitMarkdownOutput || !this.splitNote || !this.notes[this.splitNote]) return;
+    const savedHtml = this.markdownOutput.innerHTML;
+    const savedVal = this.markdownInput.value;
+    // Temporarily render using existing markdown engine
+    const prevActive = this.activeNote;
+    this.activeNote = this.splitNote;
+    this.markdownInput.value = this.notes[this.splitNote].content;
+    this.renderMarkdown();
+    this.splitMarkdownOutput.innerHTML = this.markdownOutput.innerHTML;
+    this.activeNote = prevActive;
+    this.markdownInput.value = savedVal;
+    this.markdownOutput.innerHTML = savedHtml;
+  }
+
+  saveSplitNote() {
+    if (!this.splitNote || !this.notes[this.splitNote] || !this.splitEditor) return;
+    const key = this.splitNote;
+    const note = this.notes[key];
+    const content = this.splitEditor.value;
+    note.content = content;
+    note.modified = Math.floor(Date.now() / 1000);
+    const { outlinks, tags } = this.parseMetadata(content);
+    note.outlinks = outlinks;
+    note.tags = tags;
+    if (key === this.activeNote && this.markdownInput.value !== content) {
+      this.markdownInput.value = content;
+      if (!this.isEditMode) this.renderMarkdown();
+    }
+    this.updateGraphLinks();
+    if (this.isTauri && note.filePath) {
+      this.scheduleDiskSave(key, note.filePath, content);
+    } else {
+      this.recordBrowserSnapshot(key, content);
+      this.persistBrowserVault();
+    }
+  }
+
+  openSplitNoteByTarget(target) {
+    const key = this.resolveNoteKey(target);
+    if (key) this.openSplitMode(key);
+  }
+
   hideGraph() {
     this.graphViewPanel.classList.add('hidden');
+    this.graph?.stopAnimation();
+    if (this.activeNote === '__blank__') {
+      this.blankTabView?.classList.remove('hidden');
+      return;
+    }
     if (this.activeNote && this.notes[this.activeNote]) {
       this.noteHeaderEl?.classList.remove('hidden');
     }
@@ -3314,7 +3947,17 @@ class ZenApp {
     this.searchResultsEl.innerHTML = '';
 
     const matches = [];
-    for (const [noteKey, note] of Object.entries(this.notes)) {
+    if (!q) {
+      const prioritized = [
+        ...Array.from(this.pinnedNotes),
+        ...this.recentNotes
+      ].filter((k, i, arr) => arr.indexOf(k) === i && this.notes[k]);
+      const rest = Object.keys(this.notes).filter(k => !prioritized.includes(k));
+      for (const noteKey of [...prioritized, ...rest]) {
+        matches.push({ noteKey, note: this.notes[noteKey], lineIndex: -1, lineSnippet: '' });
+      }
+    } else {
+      for (const [noteKey, note] of Object.entries(this.notes)) {
       const titleMatch = note.title.toLowerCase().includes(q);
       const folderMatch = note.folder && note.folder.toLowerCase().includes(q);
       let lineIndex = -1;
@@ -3331,8 +3974,9 @@ class ZenApp {
         }
       }
 
-      if (!q || titleMatch || folderMatch || lineIndex !== -1) {
-        matches.push({ noteKey, note, lineIndex, lineSnippet });
+        if (titleMatch || folderMatch || lineIndex !== -1) {
+          matches.push({ noteKey, note, lineIndex, lineSnippet });
+        }
       }
     }
 
@@ -3626,8 +4270,65 @@ class ZenApp {
       }
     });
 
+    // v0.5 Blank Tab, Split Mode & Graph Controls
+    this.newTabBtn?.addEventListener('click', () => this.openBlankTab({ reuse: false }));
+    document.getElementById('blank-new-note-btn')?.addEventListener('click', async () => {
+      const newName = this.getTimestampName();
+      await this.openNote(newName);
+      this.markdownInput.focus();
+    });
+    document.getElementById('blank-daily-btn')?.addEventListener('click', () => {
+      this.openDailyNoteForDate(this.getTodayDateString());
+    });
+    document.getElementById('blank-graph-btn')?.addEventListener('click', () => {
+      this.openGraphView();
+    });
+    document.getElementById('blank-search-btn')?.addEventListener('click', () => {
+      this.openSearchModal();
+    });
+
+    this.splitToggleBtn?.addEventListener('click', () => this.toggleSplitMode());
+    this.splitCloseBtn?.addEventListener('click', () => this.closeSplitMode());
+    this.splitNoteSelect?.addEventListener('change', e => this.openSplitMode(e.target.value));
+    this.splitModeBtn?.addEventListener('click', () => {
+      this.splitMode = this.splitMode === 'edit' ? 'view' : 'edit';
+      this.applySplitModeUI();
+    });
+
+    this.graphOrphansToggle?.addEventListener('change', e => {
+      this.graph?.setShowOrphans(e.target.checked);
+    });
+    this.graphRepelSlider?.addEventListener('input', e => {
+      this.graph?.setPhysicsParams({ repelStrength: parseFloat(e.target.value) });
+    });
+    this.graphDistSlider?.addEventListener('input', e => {
+      this.graph?.setPhysicsParams({ linkDistance: parseInt(e.target.value, 10) });
+    });
+    this.graphFitBtn?.addEventListener('click', () => {
+      this.graph?.zoomToFit();
+    });
+
     // Global Keyboard Shortcuts
-    window.addEventListener('keydown', e => {
+    window.addEventListener('keydown', async e => {
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'n') {
+        e.preventDefault();
+        const newName = this.getTimestampName();
+        await this.openNote(newName);
+        this.markdownInput.focus();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 't') {
+        e.preventDefault();
+        this.openBlankTab({ reuse: false });
+        return;
+      }
+
+      if (e.altKey && e.shiftKey && e.key === '\\') {
+        e.preventDefault();
+        this.toggleSplitMode();
+        return;
+      }
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         this.openSearchModal();

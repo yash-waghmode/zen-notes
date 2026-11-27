@@ -8,6 +8,7 @@ class LivePreviewEditor {
     this.onOpenWikilink = options.onOpenWikilink || null;
     this.getNoteTitles = options.getNoteTitles || (() => []);
     this.onPasteImage = options.onPasteImage || null;
+    this.resolveAssetSrc = options.resolveAssetSrc || null;
 
     this._content = '';
     this._lines = [''];
@@ -374,6 +375,8 @@ class LivePreviewEditor {
         if (m && m[2].toLowerCase() === 'x') classes.push('lp-task-checked');
       } else if (/^([ \t]*)([-*+])(\s+)(.*)$/.test(raw)) {
         classes.push('lp-list-line');
+      } else if (/^([ \t]*)(\d+\.\s+)(.*)$/.test(raw)) {
+        classes.push('lp-ol-line');
       } else if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(raw)) {
         classes.push('lp-hr');
       }
@@ -514,6 +517,17 @@ class LivePreviewEditor {
       return;
     }
 
+    // Ordered list item: 1. text
+    const olMatch = raw.match(/^([ \t]*)(\d+\.\s+)(.*)$/);
+    if (olMatch) {
+      const [, indent, numMark, body] = olMatch;
+      div.innerHTML =
+        `<span class="lp-ol-indent">${this._escapeHtml(indent)}</span>` +
+        `<span class="lp-ol-num">${this._escapeHtml(numMark)}</span>` +
+        this._renderInlineMarkdown(body);
+      return;
+    }
+
     // Horizontal rule: --- or ***
     if (/^\s*(?:---+|===+|\*\*\*+)\s*$/.test(raw)) {
       div.innerHTML = `<span class="lp-syntax">${this._escapeHtml(raw)}</span>`;
@@ -554,10 +568,15 @@ class LivePreviewEditor {
         const imgMatch = full.match(/^!\[([^\]]*)\]\(([^)]+)\)$/);
         const alt = imgMatch ? imgMatch[1] : 'image';
         const imgPath = imgMatch ? imgMatch[2] : '';
+        const resolved = this.resolveAssetSrc ? this.resolveAssetSrc(imgPath) : '';
+        const thumbHtml = resolved
+          ? `<img class="lp-inline-thumb" src="${this._escapeAttr(resolved)}" alt="${this._escapeAttr(alt)}">`
+          : '';
         result +=
           `<span class="lp-image-token">` +
           `<span class="lp-syntax">![${this._escapeHtml(alt)}](</span>` +
           `<span class="lp-image-badge">🖼 ${this._escapeHtml(alt || imgPath)}</span>` +
+          `${thumbHtml}` +
           `<span class="lp-syntax">${this._escapeHtml(imgPath)})</span>` +
           `</span>`;
       } else if (match[3]) {
@@ -1280,6 +1299,166 @@ class LivePreviewEditor {
     return Boolean(this._slashPopup && !this._slashPopup.classList.contains('hidden') && this._slashMatches.length > 0);
   }
 
+
+  _handleTableTab(shiftKey) {
+    const { start } = this.getSelectionOffsets();
+    const { line, col } = this._globalToLineCol(start);
+    const st = this._blockStates[line];
+    if (!st || (st.type !== 'table-row' && st.type !== 'table-sep')) return false;
+
+    let tStart = line;
+    while (tStart > 0 && (this._blockStates[tStart - 1]?.type === 'table-row' || this._blockStates[tStart - 1]?.type === 'table-sep')) {
+      tStart--;
+    }
+    let tEnd = line;
+    while (tEnd + 1 < this._lines.length && (this._blockStates[tEnd + 1]?.type === 'table-row' || this._blockStates[tEnd + 1]?.type === 'table-sep')) {
+      tEnd++;
+    }
+
+    const splitCells = raw => {
+      let s = raw.trim();
+      if (s.startsWith('|')) s = s.slice(1);
+      if (s.endsWith('|')) s = s.slice(0, -1);
+      return s.split('|').map(c => c.trim());
+    };
+
+    const rows = [];
+    let colCount = 0;
+    for (let r = tStart; r <= tEnd; r++) {
+      const cells = splitCells(this._lines[r]);
+      colCount = Math.max(colCount, cells.length);
+      rows.push({ isSep: this._blockStates[r].type === 'table-sep', cells });
+    }
+    if (colCount === 0) return false;
+
+    const widths = new Array(colCount).fill(3);
+    for (const row of rows) {
+      if (row.isSep) continue;
+      for (let c = 0; c < colCount; c++) {
+        widths[c] = Math.max(widths[c], (row.cells[c] || '').length);
+      }
+    }
+
+    // Determine current cell index from cursor col
+    const rawCur = this._lines[line] || '';
+    const beforeCur = rawCur.slice(0, col);
+    let curCell = Math.max(0, (beforeCur.match(/\|/g) || []).length - 1);
+    if (curCell >= colCount) curCell = colCount - 1;
+
+    let targetRow = line - tStart;
+    let targetCell = curCell + (shiftKey ? -1 : 1);
+    if (targetCell >= colCount) {
+      targetCell = 0;
+      targetRow++;
+      if (targetRow < rows.length && rows[targetRow].isSep) targetRow++;
+    } else if (targetCell < 0) {
+      targetCell = colCount - 1;
+      targetRow--;
+      if (targetRow >= 0 && rows[targetRow].isSep) targetRow--;
+    }
+
+    // Format all rows in the table
+    const formattedLines = rows.map(row => {
+      const parts = [];
+      for (let c = 0; c < colCount; c++) {
+        if (row.isSep) {
+          parts.push('-'.repeat(widths[c]));
+        } else {
+          const val = row.cells[c] || '';
+          parts.push(val.padEnd(widths[c], ' '));
+        }
+      }
+      return `| ${parts.join(' | ')} |`;
+    });
+
+    const updatedLines = [...this._lines];
+    for (let i = 0; i < formattedLines.length; i++) {
+      updatedLines[tStart + i] = formattedLines[i];
+    }
+
+    this._content = updatedLines.join('\n');
+    this._lines = updatedLines;
+    this._blockStates = this._computeBlockStates(this._lines);
+
+    // Clamp targetRow
+    if (targetRow < 0) targetRow = 0;
+    if (targetRow >= formattedLines.length) targetRow = formattedLines.length - 1;
+    const destLineIdx = tStart + targetRow;
+    let cellCol = 2;
+    for (let c = 0; c < targetCell; c++) {
+      cellCol += widths[c] + 3;
+    }
+    const newCursor = this._lineColToGlobal(destLineIdx, cellCol);
+
+    this._activeStartLine = destLineIdx;
+    this._activeEndLine = destLineIdx;
+    this._isSyncing = true;
+    this._renderAllLines();
+    this.setSelectionOffsets(newCursor, newCursor);
+    this._isSyncing = false;
+
+    this._pushHistory(this._content, newCursor, newCursor, false);
+    this._emitInput();
+    return true;
+  }
+
+  _indentOrOutdent(shiftKey) {
+    const { start, end, isBackward } = this.getSelectionOffsets();
+    const { line: sLine } = this._globalToLineCol(start);
+    const { line: eLine } = this._globalToLineCol(end);
+    const startLine = Math.min(sLine, eLine);
+    const endLine = Math.max(sLine, eLine);
+
+    const isListLike = raw =>
+      /^[ \t]*(?:[-*+]\s+|\d+\.\s+|-\s+\[[ xX]\]\s+|>\s?)/.test(raw);
+
+    if (start === end && !shiftKey && !isListLike(this._lines[startLine] || '')) {
+      this._spliceContent(start, end, '  ');
+      return;
+    }
+
+    const updatedLines = [...this._lines];
+    let startDelta = 0;
+    let totalDelta = 0;
+
+    for (let i = startLine; i <= endLine; i++) {
+      const raw = updatedLines[i] ?? '';
+      let delta = 0;
+      if (!shiftKey) {
+        updatedLines[i] = '  ' + raw;
+        delta = 2;
+      } else {
+        if (raw.startsWith('  ')) {
+          updatedLines[i] = raw.slice(2);
+          delta = -2;
+        } else if (raw.startsWith(' ') || raw.startsWith('\t')) {
+          updatedLines[i] = raw.slice(1);
+          delta = -1;
+        }
+      }
+      if (i === startLine) startDelta = delta;
+      totalDelta += delta;
+    }
+
+    const newContent = updatedLines.join('\n');
+    const nextStart = Math.max(this._lineColToGlobal(startLine, 0), start + startDelta);
+    const nextEnd = Math.max(nextStart, end + totalDelta);
+
+    this._content = newContent;
+    this._lines = updatedLines;
+    this._blockStates = this._computeBlockStates(this._lines);
+    this._activeStartLine = startLine;
+    this._activeEndLine = endLine;
+
+    this._isSyncing = true;
+    this._renderAllLines();
+    this.setSelectionOffsets(nextStart, nextEnd, isBackward);
+    this._isSyncing = false;
+
+    this._pushHistory(newContent, nextStart, nextEnd, false);
+    this._emitInput();
+  }
+
   _initEvents() {
     this.el.addEventListener('compositionstart', () => {
       this._isComposing = true;
@@ -1433,11 +1612,13 @@ class LivePreviewEditor {
         return;
       }
 
-      // Tab: insert 2 spaces
+      // Tab / Shift+Tab: Table cell navigation + auto-align, or smart indent/outdent
       if (e.key === 'Tab') {
         e.preventDefault();
-        const { start, end } = this.getSelectionOffsets();
-        this._spliceContent(start, end, '  ');
+        if (this._handleTableTab(e.shiftKey)) {
+          return;
+        }
+        this._indentOrOutdent(e.shiftKey);
         return;
       }
 
