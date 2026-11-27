@@ -74,7 +74,10 @@
       <div class="sidebar-section calendar-section" id="calendar-section">
         <div class="calendar-header-row" id="calendar-collapse-toggle" title="Toggle Daily Calendar">
           <span class="section-title">CALENDAR</span>
-          <span id="calendar-chevron" class="calendar-chevron">▾</span>
+          <div class="calendar-header-right">
+            <span id="calendar-streak-badge" class="calendar-streak-badge hidden" title="Consecutive Daily Notes streak">🔥 0d</span>
+            <span id="calendar-chevron" class="calendar-chevron">▾</span>
+          </div>
         </div>
         <div id="calendar-body" class="calendar-body">
           <div class="calendar-nav">
@@ -136,95 +139,193 @@
     <!-- Left Resizer Splitter -->
     <div id="left-resizer" class="sidebar-resizer" title="Drag to resize left sidebar"></div>
 
-    <!-- Main Content: Tabs + Breadcrumbs + Title + Editor/Viewer/Graph -->
+    <!-- Main Content: Split Tab Groups + Editor/Viewer/Graph -->
     <main id="editor-pane">
-      <!-- Tabs Bar -->
-      <div id="tab-bar">
-        <div id="tabs-container" class="tabs-list">
-          <!-- Tab items inserted here -->
-        </div>
-        <button id="new-tab-btn" class="new-tab-btn" title="New Blank Tab (Ctrl+T)">+</button>
-      </div>
-
-      <!-- Note Header: Breadcrumbs, Dedicated Editable Title & Properties -->
-      <div id="note-header" class="note-header">
-        <nav id="note-breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
-        <input type="text" id="note-title-input" class="note-title-input" placeholder="Note title..." autocomplete="off" spellcheck="false">
-        <div id="note-properties-bar" class="properties-bar"></div>
-      </div>
-
-      <!-- Note Workspace (Supports Split Mode) -->
+      <!-- Note Workspace (Supports Browser/Obsidian Split Tab Groups) -->
       <div id="content-container">
-        <div id="primary-pane" class="split-pane">
-          <!-- Live Preview Edit Mode -->
-          <div id="editor-view" class="view-panel">
-            <div id="markdown-editor" class="lp-editor" data-placeholder="Write markdown here... Use [[wikilinks]], / commands, and #tags"></div>
+        <div id="primary-pane" class="split-pane pane-focused" data-pane="primary">
+          <!-- Primary Tabs Bar -->
+          <div id="tab-bar" class="tab-bar">
+            <div id="tabs-container" class="tabs-list">
+              <!-- Tab items inserted here -->
+            </div>
+            <button id="new-tab-btn" class="new-tab-btn" title="New Blank Tab (Ctrl+T)">+</button>
           </div>
 
-          <!-- Rendered View Mode -->
-          <div id="rendered-view" class="view-panel hidden">
-            <article id="markdown-output" class="markdown-body">
-              <!-- Rendered HTML inserted here -->
-            </article>
+          <!-- Primary Note Header: Breadcrumbs, Dedicated Editable Title & Properties -->
+          <div id="note-header" class="note-header">
+            <nav id="note-breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
+            <input type="text" id="note-title-input" class="note-title-input" placeholder="Note title..." autocomplete="off" spellcheck="false">
+            <div id="note-properties-bar" class="properties-bar"></div>
           </div>
 
-          <!-- Blank New-Tab Space -->
-          <div id="blank-tab-view" class="view-panel hidden">
-            <div class="blank-space-card">
-              <h2 class="blank-space-title">Zen Notes</h2>
-              <p class="blank-space-sub">Open a note, start writing, or explore your knowledge graph.</p>
-              <div class="blank-space-actions">
-                <button id="blank-new-note-btn" class="pill-btn primary">+ New Note (Ctrl+N)</button>
-                <button id="blank-daily-btn" class="pill-btn">📅 Today's Daily Note</button>
-                <button id="blank-graph-btn" class="pill-btn">🕸️ Open Graph View</button>
-                <button id="blank-search-btn" class="pill-btn">🔍 Search Vault (Ctrl+O)</button>
+          <div class="pane-body">
+            <!-- Floating In-Note Find & Replace Bar (Primary) -->
+            <div id="primary-find-bar" class="find-bar hidden" data-pane="primary">
+              <div class="find-row">
+                <input type="text" id="primary-find-input" class="find-input" placeholder="Find in note..." autocomplete="off" spellcheck="false">
+                <span id="primary-find-count" class="find-count">0 / 0</span>
+                <button id="primary-find-case-btn" class="find-icon-btn" title="Match Case">Aa</button>
+                <button id="primary-find-prev-btn" class="find-icon-btn" title="Previous Match (Shift+Enter)">↑</button>
+                <button id="primary-find-next-btn" class="find-icon-btn" title="Next Match (Enter)">↓</button>
+                <button id="primary-find-toggle-replace-btn" class="find-icon-btn" title="Toggle Replace (Ctrl+H)">⇄</button>
+                <button id="primary-find-close-btn" class="find-icon-btn" title="Close (Esc)">×</button>
               </div>
-              <div id="blank-recent-section" class="blank-recent-section">
-                <div class="section-title">RECENT & PINNED</div>
-                <div id="blank-recent-list" class="blank-recent-list"></div>
+              <div id="primary-replace-row" class="find-row replace-row hidden">
+                <input type="text" id="primary-replace-input" class="find-input" placeholder="Replace with..." autocomplete="off" spellcheck="false">
+                <button id="primary-replace-btn" class="pill-btn small">Replace</button>
+                <button id="primary-replace-all-btn" class="pill-btn small">All</button>
               </div>
             </div>
-          </div>
 
-          <!-- Graph Mode -->
-          <div id="graph-view-panel" class="view-panel hidden">
-            <div class="graph-toolbar">
-              <span class="graph-title">Knowledge Graph</span>
-              <div class="graph-toolbar-controls">
-                <label class="graph-check-label" title="Show isolated notes">
-                  <input type="checkbox" id="graph-orphans-toggle" checked> Orphans
-                </label>
-                <label class="graph-slider-label" title="Repulsion force">
-                  Repel <input type="range" id="graph-repel-slider" min="0.4" max="2.4" step="0.1" value="1.0">
-                </label>
-                <label class="graph-slider-label" title="Link distance">
-                  Dist <input type="range" id="graph-dist-slider" min="90" max="320" step="10" value="185">
-                </label>
-                <button id="graph-fit-btn" class="pill-btn small" title="Zoom to Fit">Fit</button>
-                <input type="text" id="graph-search-input" class="graph-search-input" placeholder="Filter nodes..." autocomplete="off" spellcheck="false">
-                <button id="close-graph-btn" class="pill-btn small">Close</button>
+            <!-- Live Preview Edit Mode -->
+            <div id="editor-view" class="view-panel">
+              <div id="markdown-editor" class="lp-editor" data-placeholder="Write markdown here... Use [[wikilinks]], / commands, and #tags"></div>
+            </div>
+
+            <!-- Rendered View Mode -->
+            <div id="rendered-view" class="view-panel hidden">
+              <article id="markdown-output" class="markdown-body">
+                <!-- Rendered HTML inserted here -->
+              </article>
+            </div>
+
+            <!-- Blank New-Tab Space -->
+            <div id="blank-tab-view" class="view-panel hidden">
+              <div class="blank-space-card">
+                <h2 class="blank-space-title">Zen Notes</h2>
+                <p class="blank-space-sub">Open a note, start writing, or explore your knowledge graph.</p>
+                <div class="blank-space-actions">
+                  <button id="blank-new-note-btn" class="pill-btn primary">+ New Note (Ctrl+N)</button>
+                  <button id="blank-daily-btn" class="pill-btn">📅 Today's Daily Note</button>
+                  <button id="blank-template-btn" class="pill-btn">📋 From Template</button>
+                  <button id="blank-graph-btn" class="pill-btn">🕸️ Open Graph View</button>
+                  <button id="blank-search-btn" class="pill-btn">🔍 Search Vault (Ctrl+O)</button>
+                </div>
+                <div id="blank-recent-section" class="blank-recent-section">
+                  <div class="section-title">RECENT & PINNED</div>
+                  <div id="blank-recent-list" class="blank-recent-list"></div>
+                </div>
               </div>
             </div>
-            <canvas id="graph-canvas"></canvas>
+
+            <!-- Graph Mode -->
+            <div id="graph-view-panel" class="view-panel hidden">
+              <div class="graph-toolbar">
+                <span class="graph-title">Knowledge Graph</span>
+                <div class="graph-toolbar-controls">
+                  <label class="graph-check-label" title="Isolate active note and 1-hop links/backlinks">
+                    <input type="checkbox" id="graph-local-toggle"> Local
+                  </label>
+                  <label class="graph-check-label" title="Show isolated notes">
+                    <input type="checkbox" id="graph-orphans-toggle" checked> Orphans
+                  </label>
+                  <label class="graph-slider-label" title="Repulsion force">
+                    Repel <input type="range" id="graph-repel-slider" min="0.4" max="2.4" step="0.1" value="1.0">
+                  </label>
+                  <label class="graph-slider-label" title="Link distance">
+                    Dist <input type="range" id="graph-dist-slider" min="90" max="320" step="10" value="185">
+                  </label>
+                  <button id="graph-fit-btn" class="pill-btn small" title="Zoom to Fit">Fit</button>
+                  <input type="text" id="graph-search-input" class="graph-search-input" placeholder="Filter nodes..." autocomplete="off" spellcheck="false">
+                  <button id="close-graph-btn" class="pill-btn small">Close</button>
+                </div>
+              </div>
+              <canvas id="graph-canvas"></canvas>
+            </div>
           </div>
         </div>
 
         <div id="split-resizer" class="sidebar-resizer hidden" title="Drag to resize split pane"></div>
 
-        <div id="secondary-pane" class="split-pane secondary-pane hidden">
-          <div class="split-pane-header">
-            <select id="split-note-select" class="split-note-select" title="Choose note for split pane"></select>
+        <div id="secondary-pane" class="split-pane secondary-pane hidden" data-pane="secondary">
+          <!-- Secondary Tabs Bar -->
+          <div id="split-tab-bar" class="tab-bar">
+            <div id="split-tabs-container" class="tabs-list">
+              <!-- Secondary tab items inserted here -->
+            </div>
+            <button id="split-new-tab-btn" class="new-tab-btn" title="New Blank Tab in Split Pane">+</button>
             <div class="split-pane-actions">
-              <button id="split-mode-btn" class="pill-btn small" title="Toggle Split Pane View/Edit">View</button>
+              <button id="split-mode-btn" class="pill-btn small" title="Toggle Split Pane View/Edit (Ctrl+E)">View</button>
               <button id="split-close-btn" class="toolbar-icon-btn" title="Close Split Pane">×</button>
             </div>
           </div>
-          <div class="split-pane-body">
+
+          <!-- Secondary Note Header -->
+          <div id="split-note-header" class="note-header">
+            <nav id="split-note-breadcrumbs" class="breadcrumbs" aria-label="Breadcrumb"></nav>
+            <input type="text" id="split-note-title-input" class="note-title-input" placeholder="Note title..." autocomplete="off" spellcheck="false">
+            <div id="split-note-properties-bar" class="properties-bar"></div>
+          </div>
+
+          <div class="split-pane-body pane-body">
+            <!-- Floating In-Note Find & Replace Bar (Secondary) -->
+            <div id="secondary-find-bar" class="find-bar hidden" data-pane="secondary">
+              <div class="find-row">
+                <input type="text" id="secondary-find-input" class="find-input" placeholder="Find in note..." autocomplete="off" spellcheck="false">
+                <span id="secondary-find-count" class="find-count">0 / 0</span>
+                <button id="secondary-find-case-btn" class="find-icon-btn" title="Match Case">Aa</button>
+                <button id="secondary-find-prev-btn" class="find-icon-btn" title="Previous Match (Shift+Enter)">↑</button>
+                <button id="secondary-find-next-btn" class="find-icon-btn" title="Next Match (Enter)">↓</button>
+                <button id="secondary-find-toggle-replace-btn" class="find-icon-btn" title="Toggle Replace (Ctrl+H)">⇄</button>
+                <button id="secondary-find-close-btn" class="find-icon-btn" title="Close (Esc)">×</button>
+              </div>
+              <div id="secondary-replace-row" class="find-row replace-row hidden">
+                <input type="text" id="secondary-replace-input" class="find-input" placeholder="Replace with..." autocomplete="off" spellcheck="false">
+                <button id="secondary-replace-btn" class="pill-btn small">Replace</button>
+                <button id="secondary-replace-all-btn" class="pill-btn small">All</button>
+              </div>
+            </div>
+
             <div id="split-editor-view" class="view-panel">
               <div id="split-markdown-editor" class="lp-editor" data-placeholder="Split pane editor..."></div>
             </div>
             <div id="split-rendered-view" class="view-panel hidden">
               <article id="split-markdown-output" class="markdown-body"></article>
+            </div>
+
+            <!-- Secondary Blank Tab View -->
+            <div id="split-blank-tab-view" class="view-panel hidden">
+              <div class="blank-space-card">
+                <h2 class="blank-space-title">Zen Notes</h2>
+                <p class="blank-space-sub">Open a note, start writing, or explore your knowledge graph.</p>
+                <div class="blank-space-actions">
+                  <button id="split-blank-new-note-btn" class="pill-btn primary">+ New Note</button>
+                  <button id="split-blank-daily-btn" class="pill-btn">📅 Today's Daily Note</button>
+                  <button id="split-blank-template-btn" class="pill-btn">📋 From Template</button>
+                  <button id="split-blank-graph-btn" class="pill-btn">🕸️ Open Graph View</button>
+                  <button id="split-blank-search-btn" class="pill-btn">🔍 Search Vault</button>
+                </div>
+                <div class="blank-recent-section">
+                  <div class="section-title">RECENT & PINNED</div>
+                  <div id="split-blank-recent-list" class="blank-recent-list"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Secondary Graph View -->
+            <div id="split-graph-view-panel" class="view-panel hidden">
+              <div class="graph-toolbar">
+                <span class="graph-title">Knowledge Graph</span>
+                <div class="graph-toolbar-controls">
+                  <label class="graph-check-label" title="Isolate active note and 1-hop links/backlinks">
+                    <input type="checkbox" id="split-graph-local-toggle"> Local
+                  </label>
+                  <label class="graph-check-label" title="Show isolated notes">
+                    <input type="checkbox" id="split-graph-orphans-toggle" checked> Orphans
+                  </label>
+                  <label class="graph-slider-label" title="Repulsion force">
+                    Repel <input type="range" id="split-graph-repel-slider" min="0.4" max="2.4" step="0.1" value="1.0">
+                  </label>
+                  <label class="graph-slider-label" title="Link distance">
+                    Dist <input type="range" id="split-graph-dist-slider" min="90" max="320" step="10" value="185">
+                  </label>
+                  <button id="split-graph-fit-btn" class="pill-btn small" title="Zoom to Fit">Fit</button>
+                  <input type="text" id="split-graph-search-input" class="graph-search-input" placeholder="Filter nodes..." autocomplete="off" spellcheck="false">
+                  <button id="split-close-graph-btn" class="pill-btn small">Close</button>
+                </div>
+              </div>
+              <canvas id="split-graph-canvas"></canvas>
             </div>
           </div>
         </div>
@@ -308,7 +409,7 @@
     <div id="search-modal" class="modal-card">
       <div class="modal-search-header">
         <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-        <input type="text" id="modal-search-input" placeholder="Type note title, content, or [[wikilink]]..." autofocus autocomplete="off">
+        <input type="text" id="modal-search-input" placeholder="Type note title, content, or > for commands..." autofocus autocomplete="off">
         <span class="esc-badge">ESC</span>
       </div>
       <div id="search-results-list" class="results-list">
@@ -331,6 +432,20 @@
       <div class="input-modal-actions">
         <button id="input-modal-cancel" class="pill-btn small">Cancel</button>
         <button id="input-modal-confirm" class="pill-btn small primary">Confirm</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Template Picker Modal -->
+  <div id="template-modal-backdrop" class="modal-backdrop hidden">
+    <div id="template-modal" class="modal-card">
+      <div class="modal-search-header">
+        <span class="template-modal-icon">📋</span>
+        <span class="template-modal-heading">Choose a Note Template</span>
+        <span class="esc-badge">ESC</span>
+      </div>
+      <div id="template-list" class="results-list">
+        <!-- Populated dynamically -->
       </div>
     </div>
   </div>

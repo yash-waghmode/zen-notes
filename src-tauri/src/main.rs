@@ -1172,6 +1172,12 @@ fn watch_vault(
     Ok(())
 }
 
+#[tauri::command]
+fn export_html_file(file_path: String, content: String) -> Result<(), String> {
+    fs::write(&file_path, content)
+        .map_err(|e| format!("Failed to export HTML '{}': {}", file_path, e))
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(VaultWatcherState::default())
@@ -1197,7 +1203,8 @@ fn main() {
             get_commit_diff,
             move_item,
             save_image_asset,
-            read_image_asset
+            read_image_asset,
+            export_html_file
         ])
         .run(tauri::generate_context!())
         .expect("error while running zen-notes");

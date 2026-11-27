@@ -9,6 +9,7 @@ class LivePreviewEditor {
     this.getNoteTitles = options.getNoteTitles || (() => []);
     this.onPasteImage = options.onPasteImage || null;
     this.resolveAssetSrc = options.resolveAssetSrc || null;
+    this.onSlashTemplate = options.onSlashTemplate || null;
 
     this._content = '';
     this._lines = [''];
@@ -176,6 +177,34 @@ class LivePreviewEditor {
 
     this._pushHistory(newContent, selEnd, selEnd, true);
     this._emitInput();
+    this.el.focus();
+  }
+
+  insertProgressCallout() {
+    const { start, end } = this.getSelectionOffsets();
+    if (start !== end) {
+      const posA = this._globalToLineCol(Math.min(start, end));
+      const posB = this._globalToLineCol(Math.max(start, end));
+      const startLine = posA.line;
+      const endLine = (posB.col === 0 && posB.line > startLine) ? posB.line - 1 : posB.line;
+      const blockStart = this._lineColToGlobal(startLine, 0);
+      const blockEnd = this._lineColToGlobal(endLine, (this._lines[endLine] ?? '').length);
+      const selectedBlock = this._content.slice(blockStart, blockEnd);
+      const wrapped = `> [!progress]\n${selectedBlock}\n> [!end]`;
+      this._spliceContent(blockStart, blockEnd, wrapped);
+      const cursorEnd = blockStart + wrapped.length;
+      this.setSelectionOffsets(cursorEnd, cursorEnd);
+      this.el.focus();
+      return;
+    }
+
+    const template = '> [!progress]\n- [x] Completed task\n- [ ] Pending task\n> [!end]';
+    const { line } = this._globalToLineCol(start);
+    const lineText = this._lines[line] ?? '';
+    const needsLeadingNewline =
+      lineText.trim().length > 0 && start === this._lineColToGlobal(line, lineText.length);
+    const insertText = (needsLeadingNewline ? '\n' : '') + template;
+    this._spliceContent(start, end, insertText);
     this.el.focus();
   }
 
@@ -452,13 +481,8 @@ class LivePreviewEditor {
       return;
     }
 
-    if (state.type === 'progress-open') {
-      div.innerHTML = `<span class="lp-callout-badge">⚡ PROGRESS TRACKER</span><span class="lp-syntax">${this._escapeHtml(raw)}</span>`;
-      return;
-    }
-
-    if (state.type === 'progress-close') {
-      div.innerHTML = `<span class="lp-callout-end-label">End Progress</span><span class="lp-syntax">${this._escapeHtml(raw)}</span>`;
+    if (state.type === 'progress-open' || state.type === 'progress-close') {
+      div.innerHTML = `<span class="lp-syntax">${this._escapeHtml(raw)}</span>`;
       return;
     }
 
@@ -1160,8 +1184,20 @@ class LivePreviewEditor {
         label: 'Progress Callout',
         hint: '[!progress]',
         keywords: 'progress callout tracker',
-        type: 'insert',
-        value: '> [!progress]\n- [x] Completed task\n- [ ] Pending task\n> [!end]'
+        type: 'action',
+        onSelect: () => this.insertProgressCallout()
+      },
+      {
+        id: 'template',
+        label: 'Insert Template',
+        hint: 'templates/',
+        keywords: 'template meeting study guide snippet',
+        type: 'action',
+        onSelect: replaceStart => {
+          if (this.onSlashTemplate) {
+            this.onSlashTemplate(this, replaceStart);
+          }
+        }
       },
       {
         id: 'date',
@@ -1278,6 +1314,12 @@ class LivePreviewEditor {
     const replaceEnd = lineStartGlobal + endCol;
 
     this._hideSlashMenu();
+    if (typeof cmd.onSelect === 'function') {
+      this._spliceContent(replaceStart, replaceEnd, '');
+      cmd.onSelect(replaceStart);
+      this.el.focus();
+      return;
+    }
     this._spliceContent(replaceStart, replaceEnd, cmd.value);
     if (cmd.cursorBack) {
       const pos = replaceStart + cmd.value.length - cmd.cursorBack;

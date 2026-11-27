@@ -28,11 +28,20 @@ class ZenApp {
     } catch {
       this.recentNotes = [];
     }
+    this.focusedPane = 'primary';
     this.splitActive = false;
+    this.splitTabs = [];
     this.splitNote = null;
     this.splitMode = 'edit';
+    this.splitNoteModes = {};
     this.splitEditor = null;
     this.graph = null;
+    this.splitGraph = null;
+    this.findState = {
+      primary: { open: false, replaceOpen: false, caseSensitive: false, matches: [], index: -1 },
+      secondary: { open: false, replaceOpen: false, caseSensitive: false, matches: [], index: -1 }
+    };
+    this._templatePickerContext = { mode: 'new', editor: null };
 
     this.isTauri = this.detectTauri();
     this.vaultDir = null;
@@ -160,10 +169,11 @@ class ZenApp {
     this.editorContainer = document.getElementById('markdown-editor');
     this.markdownInput = new LivePreviewEditor(this.editorContainer, {
       onInput: () => this.saveCurrentNote(),
-      onOpenWikilink: (target, opts) => this.openNote(target, opts),
+      onOpenWikilink: (target, opts) => this.openNote(target, { ...opts, pane: 'primary' }),
       getNoteTitles: () => this.getWikilinkSuggestions(),
       onPasteImage: (file, dataUrl) => this.handlePasteImage(file, dataUrl),
-      resolveAssetSrc: src => this.resolveAssetSrcSync(src)
+      resolveAssetSrc: src => this.resolveAssetSrcSync(src),
+      onSlashTemplate: ed => this.openTemplatePicker({ mode: 'insert', editor: ed })
     });
     this.markdownOutput = document.getElementById('markdown-output');
     this.editorView = document.getElementById('editor-view');
@@ -224,24 +234,43 @@ class ZenApp {
     this.blankRecentListEl = document.getElementById('blank-recent-list');
     this.newTabBtn = document.getElementById('new-tab-btn');
 
+    this.calStreakBadgeEl = document.getElementById('calendar-streak-badge');
     this.splitToggleBtn = document.getElementById('split-toggle-btn');
     this.splitResizer = document.getElementById('split-resizer');
     this.primaryPane = document.getElementById('primary-pane');
     this.secondaryPane = document.getElementById('secondary-pane');
-    this.splitNoteSelect = document.getElementById('split-note-select');
+    this.splitTabsContainerEl = document.getElementById('split-tabs-container');
+    this.splitNewTabBtn = document.getElementById('split-new-tab-btn');
+    this.splitNoteHeaderEl = document.getElementById('split-note-header');
+    this.splitBreadcrumbsEl = document.getElementById('split-note-breadcrumbs');
+    this.splitNoteTitleInput = document.getElementById('split-note-title-input');
+    this.splitPropertiesBarEl = document.getElementById('split-note-properties-bar');
     this.splitModeBtn = document.getElementById('split-mode-btn');
     this.splitCloseBtn = document.getElementById('split-close-btn');
     this.splitEditorView = document.getElementById('split-editor-view');
     this.splitRenderedView = document.getElementById('split-rendered-view');
     this.splitMarkdownOutput = document.getElementById('split-markdown-output');
     this.splitEditorContainer = document.getElementById('split-markdown-editor');
+    this.splitBlankTabView = document.getElementById('split-blank-tab-view');
+    this.splitBlankRecentListEl = document.getElementById('split-blank-recent-list');
+    this.splitGraphViewPanel = document.getElementById('split-graph-view-panel');
+    this.splitGraphSearchInput = document.getElementById('split-graph-search-input');
+    this.splitGraphLocalToggle = document.getElementById('split-graph-local-toggle');
+    this.splitGraphOrphansToggle = document.getElementById('split-graph-orphans-toggle');
+    this.splitGraphRepelSlider = document.getElementById('split-graph-repel-slider');
+    this.splitGraphDistSlider = document.getElementById('split-graph-dist-slider');
+    this.splitGraphFitBtn = document.getElementById('split-graph-fit-btn');
+    this.graphLocalToggle = document.getElementById('graph-local-toggle');
+    this.templateModal = document.getElementById('template-modal-backdrop');
+    this.templateListEl = document.getElementById('template-list');
     if (this.splitEditorContainer) {
       this.splitEditor = new LivePreviewEditor(this.splitEditorContainer, {
         onInput: () => this.saveSplitNote(),
         onOpenWikilink: (target, opts) => this.openSplitNoteByTarget(target, opts),
         getNoteTitles: () => this.getWikilinkSuggestions(),
         onPasteImage: (file, dataUrl) => this.handlePasteImage(file, dataUrl),
-        resolveAssetSrc: src => this.resolveAssetSrcSync(src)
+        resolveAssetSrc: src => this.resolveAssetSrcSync(src),
+        onSlashTemplate: ed => this.openTemplatePicker({ mode: 'insert', editor: ed })
       });
     }
 
@@ -896,6 +925,45 @@ class ZenApp {
 
       this.calGridEl.appendChild(btn);
     }
+    this.updateDailyStreakBadge();
+  }
+
+  computeDailyStreak() {
+    const dailyDates = new Set();
+    for (const [key, note] of Object.entries(this.notes)) {
+      const m = (note?.title || key).match(/^Daily\s+(\d{4}-\d{2}-\d{2})$/i);
+      if (m) dailyDates.add(m[1]);
+    }
+    if (dailyDates.size === 0) return 0;
+
+    const toDateStr = d =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
+    const cursor = new Date();
+    cursor.setHours(0, 0, 0, 0);
+    if (!dailyDates.has(toDateStr(cursor))) {
+      cursor.setDate(cursor.getDate() - 1);
+      if (!dailyDates.has(toDateStr(cursor))) return 0;
+    }
+
+    let streak = 0;
+    while (dailyDates.has(toDateStr(cursor))) {
+      streak++;
+      cursor.setDate(cursor.getDate() - 1);
+    }
+    return streak;
+  }
+
+  updateDailyStreakBadge() {
+    if (!this.calStreakBadgeEl) return;
+    const streak = this.computeDailyStreak();
+    if (streak > 0) {
+      this.calStreakBadgeEl.textContent = `🔥 ${streak}d`;
+      this.calStreakBadgeEl.title = `${streak}-day consecutive Daily Note streak`;
+      this.calStreakBadgeEl.classList.remove('hidden');
+    } else {
+      this.calStreakBadgeEl.classList.add('hidden');
+    }
   }
 
   async openDailyNoteForDate(dateStr) {
@@ -1002,7 +1070,10 @@ class ZenApp {
           activeNote: this.activeNote,
           expandedFolders: Array.from(this.expandedFolders),
           splitActive: this.splitActive,
-          splitNote: this.splitNote
+          splitTabs: this.splitTabs,
+          splitNote: this.splitNote,
+          splitNoteModes: this.splitNoteModes,
+          focusedPane: this.focusedPane
         })
       );
     } catch (err) {
@@ -1016,10 +1087,15 @@ class ZenApp {
       if (!raw) return;
       const s = JSON.parse(raw);
       if (Array.isArray(s.openTabs)) {
-        const valid = s.openTabs.filter(t => t === '__blank__' || Boolean(this.notes[t]));
+        const valid = s.openTabs.filter(
+          t => t === '__blank__' || t === '__graph__' || Boolean(this.notes[t])
+        );
         if (valid.length > 0) this.openTabs = valid;
       }
-      if (s.activeNote && (s.activeNote === '__blank__' || this.notes[s.activeNote])) {
+      if (
+        s.activeNote &&
+        (s.activeNote === '__blank__' || s.activeNote === '__graph__' || this.notes[s.activeNote])
+      ) {
         this.activeNote = s.activeNote;
       }
       if (Array.isArray(s.expandedFolders)) {
@@ -1027,8 +1103,30 @@ class ZenApp {
           if (this.folders.has(f)) this.expandedFolders.add(f);
         }
       }
-      if (s.splitActive && s.splitNote && this.notes[s.splitNote]) {
-        this.openSplitMode(s.splitNote);
+      if (s.splitNoteModes && typeof s.splitNoteModes === 'object') {
+        this.splitNoteModes = s.splitNoteModes;
+      }
+      if (s.splitActive) {
+        const validSplit = Array.isArray(s.splitTabs)
+          ? s.splitTabs.filter(t => t === '__blank__' || t === '__graph__' || Boolean(this.notes[t]))
+          : [];
+        if (validSplit.length > 0) {
+          this.splitTabs = validSplit;
+        } else if (s.splitNote && this.notes[s.splitNote]) {
+          this.splitTabs = [s.splitNote];
+        }
+        const targetSplit =
+          s.splitNote && (s.splitNote === '__blank__' || s.splitNote === '__graph__' || this.notes[s.splitNote])
+            ? s.splitNote
+            : this.splitTabs[0];
+        if (targetSplit) {
+          this.openSplitMode(targetSplit, { focus: s.focusedPane === 'secondary' });
+        }
+      }
+      if (s.focusedPane === 'secondary' && this.splitActive) {
+        this.setFocusedPane('secondary');
+      } else {
+        this.setFocusedPane('primary');
       }
     } catch (err) {
       console.warn('Could not restore workspace session:', err);
@@ -1954,7 +2052,8 @@ class ZenApp {
       const isPinned = this.pinnedNotes.has(noteKey);
       items.push(
         { label: '📑 Open in New Tab', onClick: () => this.openNote(noteKey, { newTab: true }) },
-        { label: '◫ Open in Split Pane', onClick: () => this.openSplitMode(noteKey) },
+        { label: '◫ Split Right', onClick: () => this.openSplitMode(noteKey, { newTab: true, focus: true }) },
+        { label: '🌐 Export as HTML', onClick: () => this.exportNoteAsHtml(noteKey) },
         { label: isPinned ? '📌 Unpin Note' : '📌 Pin Note', onClick: () => this.togglePinNote(noteKey) },
         { label: '✏️ Rename Note', onClick: () => this.renameNotePrompt(noteKey) },
         { label: '🧬 Duplicate Note', onClick: () => this.duplicateNote(noteKey) },
@@ -1974,8 +2073,42 @@ class ZenApp {
         danger: true,
         onClick: () => this.deleteItemPermanently('note', noteKey)
       });
+    } else if (target.type === 'tab') {
+      const tabKey = target.key;
+      const pane = target.pane || 'primary';
+      const isRealNote = tabKey && tabKey !== '__blank__' && tabKey !== '__graph__' && Boolean(this.notes[tabKey]);
+      if (pane === 'primary') {
+        items.push({
+          label: '◫ Split Right',
+          onClick: () => this.openSplitMode(tabKey, { newTab: true, focus: true })
+        });
+      } else {
+        items.push({
+          label: '◫ Open in Primary Pane',
+          onClick: () => {
+            if (tabKey === '__graph__') this.openGraphView('primary');
+            else if (tabKey === '__blank__') this.openBlankTab({ pane: 'primary' });
+            else this.openNote(tabKey, { newTab: true, pane: 'primary' });
+          }
+        });
+      }
+      if (isRealNote) {
+        items.push({
+          label: '🌐 Export as HTML',
+          onClick: () => this.exportNoteAsHtml(tabKey)
+        });
+      }
+      items.push({ divider: true });
+      items.push({
+        label: '× Close Tab',
+        onClick: () => {
+          if (pane === 'secondary') this.closeSplitTab(tabKey);
+          else this.closeTab(tabKey);
+        }
+      });
     } else if (target.type === 'editor') {
-      const selected = this.markdownInput.getSelectedText();
+      const ed = target.editor || this.getFocusedEditor() || this.markdownInput;
+      const selected = ed.getSelectedText();
       items.push(
         {
           label: '✂️ Cut',
@@ -1983,7 +2116,7 @@ class ZenApp {
           onClick: async () => {
             if (selected) {
               await this.copyToClipboard(selected, 'Cut');
-              this.markdownInput.insertAtCursor('');
+              ed.insertAtCursor('');
             }
           }
         },
@@ -2000,7 +2133,7 @@ class ZenApp {
           onClick: async () => {
             try {
               const text = await navigator.clipboard.readText();
-              if (text) this.markdownInput.insertAtCursor(text.replace(/\r\n/g, '\n'));
+              if (text) ed.insertAtCursor(text.replace(/\r\n/g, '\n'));
             } catch (err) {
               console.warn('Clipboard read failed:', err);
             }
@@ -2011,45 +2144,46 @@ class ZenApp {
           label: '✏️ Format',
           shortcut: '▸',
           submenu: [
-            { label: 'B  Bold', shortcut: 'Ctrl+B', onClick: () => this.markdownInput.wrapSelection('**', '**', 'bold') },
-            { label: 'I  Italic', shortcut: 'Ctrl+I', onClick: () => this.markdownInput.wrapSelection('*', '*', 'italic') },
-            { label: 'S  Strikethrough', onClick: () => this.markdownInput.wrapSelection('~~', '~~', 'text') },
-            { label: '<> Code', onClick: () => this.markdownInput.wrapSelection('`', '`', 'code') }
+            { label: 'B  Bold', shortcut: 'Ctrl+B', onClick: () => ed.wrapSelection('**', '**', 'bold') },
+            { label: 'I  Italic', shortcut: 'Ctrl+I', onClick: () => ed.wrapSelection('*', '*', 'italic') },
+            { label: 'S  Strikethrough', onClick: () => ed.wrapSelection('~~', '~~', 'text') },
+            { label: '<> Code', onClick: () => ed.wrapSelection('`', '`', 'code') }
           ]
         },
         {
           label: '¶  Paragraph',
           shortcut: '▸',
           submenu: [
-            { label: 'H1  Heading 1', onClick: () => this.markdownInput.applyBlockFormat('h1') },
-            { label: 'H2  Heading 2', onClick: () => this.markdownInput.applyBlockFormat('h2') },
-            { label: 'H3  Heading 3', onClick: () => this.markdownInput.applyBlockFormat('h3') },
-            { label: '•  Bullet List', onClick: () => this.markdownInput.applyBlockFormat('bullet') },
-            { label: '☑  Checklist', onClick: () => this.markdownInput.applyBlockFormat('checklist') },
-            { label: '❝  Blockquote', onClick: () => this.markdownInput.applyBlockFormat('blockquote') },
-            { label: '¶  Plain Paragraph', onClick: () => this.markdownInput.applyBlockFormat('paragraph') }
+            { label: 'H1  Heading 1', onClick: () => ed.applyBlockFormat('h1') },
+            { label: 'H2  Heading 2', onClick: () => ed.applyBlockFormat('h2') },
+            { label: 'H3  Heading 3', onClick: () => ed.applyBlockFormat('h3') },
+            { label: '•  Bullet List', onClick: () => ed.applyBlockFormat('bullet') },
+            { label: '☑  Checklist', onClick: () => ed.applyBlockFormat('checklist') },
+            { label: '❝  Blockquote', onClick: () => ed.applyBlockFormat('blockquote') },
+            { label: '¶  Plain Paragraph', onClick: () => ed.applyBlockFormat('paragraph') }
           ]
         },
         {
           label: '➕ Insert',
           shortcut: '▸',
           submenu: [
-            { label: '🔗 Wikilink', shortcut: '[[...]]', onClick: () => this.markdownInput.wrapSelection('[[', ']]', '') },
+            { label: '🔗 Wikilink', shortcut: '[[...]]', onClick: () => ed.wrapSelection('[[', ']]', '') },
             {
               label: '📊 Table (3×3)',
               onClick: () =>
-                this.markdownInput.insertAtCursor(
+                ed.insertAtCursor(
                   '\n| Column 1 | Column 2 | Column 3 |\n| --- | --- | --- |\n| Cell 1 | Cell 2 | Cell 3 |\n| Cell 4 | Cell 5 | Cell 6 |\n'
                 )
             },
             {
               label: '⚡ Progress Callout',
-              onClick: () =>
-                this.markdownInput.insertAtCursor(
-                  '\n> [!progress]\n- [x] Completed task\n- [ ] Pending task\n- [ ] Another task\n> [!end]\n'
-                )
+              onClick: () => ed.insertProgressCallout()
             },
-            { label: '📅 Today’s Date', onClick: () => this.markdownInput.insertAtCursor(this.getTodayDateString()) }
+            {
+              label: '📋 Note Template',
+              onClick: () => this.openTemplatePicker({ mode: 'insert', editor: ed })
+            },
+            { label: '📅 Today’s Date', onClick: () => ed.insertAtCursor(this.getTodayDateString()) }
           ]
         }
       );
@@ -2186,11 +2320,18 @@ class ZenApp {
     this.tabsContainerEl.innerHTML = '';
     this.openTabs.forEach((noteKey, idx) => {
       const isBlank = noteKey === '__blank__';
-      const note = isBlank ? null : this.notes[noteKey];
-      const displayTitle = isBlank ? 'New Tab' : note ? note.title : noteKey.replace(/\.md$/i, '');
+      const isGraph = noteKey === '__graph__';
+      const note = isBlank || isGraph ? null : this.notes[noteKey];
+      const displayTitle = isBlank
+        ? 'New Tab'
+        : isGraph
+        ? '🕸️ Graph View'
+        : note
+        ? note.title
+        : noteKey.replace(/\.md$/i, '');
       const tab = document.createElement('div');
       tab.className = `tab ${this.activeNote === noteKey ? 'active' : ''}`;
-      tab.title = isBlank ? 'New Blank Tab' : noteKey;
+      tab.title = isBlank ? 'New Blank Tab' : isGraph ? 'Knowledge Graph' : noteKey;
       tab.draggable = true;
       tab.innerHTML = `
         <span>${this.escapeHtml(displayTitle)}</span>
@@ -2198,13 +2339,22 @@ class ZenApp {
       `;
 
       tab.addEventListener('click', e => {
+        this.setFocusedPane('primary');
         if (e.target.classList.contains('tab-close')) {
           this.closeTab(noteKey);
         } else if (isBlank) {
-          this.openBlankTab({ reuse: false });
+          this.openBlankTab({ reuse: false, pane: 'primary' });
+        } else if (isGraph) {
+          this.openGraphView('primary');
         } else {
-          this.openNote(noteKey, { newTab: true });
+          this.openNote(noteKey, { newTab: true, pane: 'primary' });
         }
+      });
+
+      tab.addEventListener('contextmenu', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.showContextMenu(e.clientX, e.clientY, { type: 'tab', key: noteKey, pane: 'primary' });
       });
 
       tab.addEventListener('auxclick', e => {
@@ -2308,7 +2458,29 @@ class ZenApp {
   }
 
 
-  openBlankTab({ reuse = false } = {}) {
+  openBlankTab({ reuse = false, pane = null } = {}) {
+    const targetPane = pane || this.focusedPane || 'primary';
+    if (targetPane === 'secondary' && this.splitActive) {
+      if (!this.splitTabs.includes('__blank__')) {
+        if (reuse && this.splitNote && this.splitTabs.includes(this.splitNote)) {
+          const idx = this.splitTabs.indexOf(this.splitNote);
+          this.splitTabs[idx] = '__blank__';
+        } else {
+          this.splitTabs.push('__blank__');
+        }
+      }
+      this.splitNote = '__blank__';
+      this.splitNoteHeaderEl?.classList.add('hidden');
+      this.splitEditorView?.classList.add('hidden');
+      this.splitRenderedView?.classList.add('hidden');
+      this.splitGraphViewPanel?.classList.add('hidden');
+      this.splitBlankTabView?.classList.remove('hidden');
+      this.renderSplitTabs();
+      this.renderBlankTabView(this.splitBlankRecentListEl, 'secondary');
+      this.saveWorkspaceSession();
+      return;
+    }
+
     if (!this.openTabs.includes('__blank__')) {
       if (reuse && this.activeNote && this.openTabs.includes(this.activeNote)) {
         const idx = this.openTabs.indexOf(this.activeNote);
@@ -2327,21 +2499,21 @@ class ZenApp {
     this.statusWords.textContent = '0 words';
     this.statusChars.textContent = '0 chars';
     this.renderTabs();
-    this.renderBlankTabView();
+    this.renderBlankTabView(this.blankRecentListEl, 'primary');
     this.renderRightSidebar();
     this.saveWorkspaceSession();
   }
 
-  renderBlankTabView() {
-    if (!this.blankRecentListEl) return;
-    this.blankRecentListEl.innerHTML = '';
+  renderBlankTabView(containerEl = this.blankRecentListEl, pane = 'primary') {
+    if (!containerEl) return;
+    containerEl.innerHTML = '';
     const keys = [
       ...Array.from(this.pinnedNotes),
       ...this.recentNotes
     ].filter((k, i, arr) => arr.indexOf(k) === i && this.notes[k]).slice(0, 8);
 
     if (keys.length === 0) {
-      this.blankRecentListEl.innerHTML = '<span class="empty-state">No recent notes yet</span>';
+      containerEl.innerHTML = '<span class="empty-state">No recent notes yet</span>';
       return;
     }
     for (const key of keys) {
@@ -2350,8 +2522,8 @@ class ZenApp {
       btn.className = 'blank-recent-chip';
       btn.textContent = `${this.pinnedNotes.has(key) ? '📌 ' : ''}${note.title}`;
       btn.title = key;
-      btn.addEventListener('click', () => this.openNote(key));
-      this.blankRecentListEl.appendChild(btn);
+      btn.addEventListener('click', () => this.openNote(key, { pane }));
+      containerEl.appendChild(btn);
     }
   }
 
@@ -2422,6 +2594,20 @@ class ZenApp {
       typeof optionsOrContent === 'string'
         ? { initialContent: optionsOrContent }
         : optionsOrContent || {};
+
+    if (targetOrKey === '__blank__') {
+      this.openBlankTab({ reuse: false, pane: opts.pane || this.focusedPane });
+      return;
+    }
+    if (targetOrKey === '__graph__') {
+      this.openGraphView(opts.pane || this.focusedPane);
+      return;
+    }
+
+    const targetPane = opts.pane || (opts.fromSplit ? 'secondary' : this.focusedPane || 'primary');
+    if (targetPane === 'secondary' && this.splitActive && !opts.forcePrimary) {
+      return this.openNoteInSecondary(targetOrKey, opts);
+    }
 
     const initialContent = opts.initialContent ?? null;
     const newTab = Boolean(opts.newTab);
@@ -2589,15 +2775,36 @@ class ZenApp {
 
   closeTab(title) {
     this.openTabs = this.openTabs.filter(t => t !== title);
+    if (this.openTabs.length === 0) {
+      if (this.splitActive && this.splitTabs.length > 0) {
+        this.openTabs = [...this.splitTabs];
+        const nextPrimary = this.splitNote || this.openTabs[this.openTabs.length - 1];
+        this.closeSplitMode();
+        this.setFocusedPane('primary');
+        if (nextPrimary) {
+          this.openNote(nextPrimary, { newTab: true, pane: 'primary', forcePrimary: true });
+        }
+        return;
+      }
+      this.activeNote = null;
+      this.renderEmptyEditorState();
+      this.renderTabs();
+      this.saveWorkspaceSession();
+      return;
+    }
+
     if (this.activeNote === title) {
       this.activeNote = this.openTabs[this.openTabs.length - 1] || null;
-      if (this.activeNote) {
-        this.openNote(this.activeNote, { newTab: true });
-      } else {
-        this.renderEmptyEditorState();
+      if (this.activeNote === '__blank__') {
+        this.openBlankTab({ pane: 'primary' });
+      } else if (this.activeNote === '__graph__') {
+        this.openGraphView('primary');
+      } else if (this.activeNote) {
+        this.openNote(this.activeNote, { newTab: true, pane: 'primary', forcePrimary: true });
       }
     }
     this.renderTabs();
+    this.saveWorkspaceSession();
     if (!this.isTauri) {
       this.persistBrowserVault();
     }
@@ -2897,7 +3104,7 @@ class ZenApp {
     this.updateStats();
     if (this.splitActive && this.splitNote === title && this.splitEditor) {
       if (this.splitEditor.value !== content) this.splitEditor.value = content;
-      if (this.splitMode === 'view') this.renderSplitMarkdown();
+      if (this.getPaneNoteMode('secondary', title) === 'view') this.renderSplitMarkdown();
     }
 
     if (this.isTauri && note.filePath) {
@@ -3722,6 +3929,44 @@ class ZenApp {
     return relPath;
   }
 
+  setFocusedPane(pane) {
+    this.focusedPane = pane === 'secondary' && this.splitActive ? 'secondary' : 'primary';
+    this.primaryPane?.classList.toggle('pane-focused', this.focusedPane === 'primary');
+    this.secondaryPane?.classList.toggle('pane-focused', this.focusedPane === 'secondary');
+  }
+
+  getFocusedNoteKey() {
+    if (this.focusedPane === 'secondary' && this.splitActive) {
+      return this.splitNote;
+    }
+    return this.activeNote;
+  }
+
+  getFocusedEditor() {
+    if (this.focusedPane === 'secondary' && this.splitActive) {
+      return this.splitEditor || this.markdownInput;
+    }
+    return this.markdownInput;
+  }
+
+  getPaneNoteMode(pane, noteKey) {
+    if (!noteKey) return 'edit';
+    if (pane === 'secondary') {
+      return this.splitNoteModes[noteKey] === 'view' ? 'view' : 'edit';
+    }
+    return this.getNoteMode(noteKey);
+  }
+
+  setPaneNoteMode(pane, noteKey, mode) {
+    if (!noteKey) return;
+    const normalized = mode === 'view' ? 'view' : 'edit';
+    if (pane === 'secondary') {
+      this.splitNoteModes[noteKey] = normalized;
+    } else {
+      this.setNoteMode(noteKey, normalized);
+    }
+  }
+
   applyModeUI(mode, { focusEditor = false } = {}) {
     const isEdit = mode !== 'view';
     if (isEdit) {
@@ -3739,8 +3984,19 @@ class ZenApp {
     }
   }
 
-  toggleViewMode() {
-    if (!this.activeNote) return;
+  toggleViewMode(pane = null) {
+    const targetPane = pane || this.focusedPane || 'primary';
+    if (targetPane === 'secondary' && this.splitActive) {
+      if (!this.splitNote || !this.notes[this.splitNote]) return;
+      const cur = this.getPaneNoteMode('secondary', this.splitNote);
+      const next = cur === 'edit' ? 'view' : 'edit';
+      if (next === 'view') this.saveSplitNote();
+      this.setPaneNoteMode('secondary', this.splitNote, next);
+      this.applySplitModeUI({ focusEditor: next === 'edit' });
+      this.saveWorkspaceSession();
+      return;
+    }
+    if (!this.activeNote || !this.notes[this.activeNote]) return;
     const nextMode = this.isEditMode ? 'view' : 'edit';
     if (nextMode === 'view') {
       this.saveCurrentNote();
@@ -3749,10 +4005,58 @@ class ZenApp {
     this.applyModeUI(nextMode, { focusEditor: nextMode === 'edit' });
   }
 
-  openGraphView() {
+  openGraphView(pane = null) {
+    const targetPane = pane || this.focusedPane || 'primary';
+    if (targetPane === 'secondary' && this.splitActive) {
+      this.saveSplitNote();
+      if (!this.splitTabs.includes('__graph__')) {
+        this.splitTabs.push('__graph__');
+      }
+      this.splitNote = '__graph__';
+      this.splitNoteHeaderEl?.classList.add('hidden');
+      this.splitEditorView?.classList.add('hidden');
+      this.splitRenderedView?.classList.add('hidden');
+      this.splitBlankTabView?.classList.add('hidden');
+      this.splitGraphViewPanel?.classList.remove('hidden');
+
+      if (!this.splitGraph) {
+        const canvas = document.getElementById('split-graph-canvas');
+        if (canvas) {
+          this.splitGraph = new KnowledgeGraph(canvas);
+          this.splitGraph.onSelectNode = (title, opts) => {
+            this.openNote(title, { ...opts, pane: 'secondary' });
+          };
+        }
+      }
+      if (this.splitGraph) {
+        if (this.splitGraphSearchInput) {
+          this.splitGraph.setSearchQuery(this.splitGraphSearchInput.value);
+        }
+        this.splitGraph.setData(this.notes);
+        const centerKey =
+          (this.activeNote && this.notes[this.activeNote] ? this.activeNote : null) ||
+          Object.keys(this.notes)[0] ||
+          null;
+        this.splitGraph.setCenterNode(centerKey);
+        if (this.splitGraphLocalToggle) {
+          this.splitGraph.setLocalMode(this.splitGraphLocalToggle.checked, centerKey);
+        }
+        this.splitGraph.resize();
+      }
+      this.renderSplitTabs();
+      this.saveWorkspaceSession();
+      return;
+    }
+
     this.saveCurrentNote();
+    if (!this.openTabs.includes('__graph__')) {
+      this.openTabs.push('__graph__');
+    }
+    const prevCenter = this.activeNote && this.notes[this.activeNote] ? this.activeNote : null;
+    this.activeNote = '__graph__';
     this.editorView.classList.add('hidden');
     this.renderedView.classList.add('hidden');
+    this.blankTabView?.classList.add('hidden');
     this.noteHeaderEl?.classList.add('hidden');
     this.graphViewPanel.classList.remove('hidden');
 
@@ -3760,14 +4064,25 @@ class ZenApp {
       const canvas = document.getElementById('graph-canvas');
       this.graph = new KnowledgeGraph(canvas);
       this.graph.onSelectNode = (title, opts) => {
-        this.openNote(title, opts);
+        this.openNote(title, { ...opts, pane: 'primary' });
       };
     }
     if (this.graphSearchInput) {
       this.graph.setSearchQuery(this.graphSearchInput.value);
     }
     this.graph.setData(this.notes);
+    const centerKey =
+      prevCenter ||
+      (this.splitActive && this.splitNote && this.notes[this.splitNote] ? this.splitNote : null) ||
+      Object.keys(this.notes)[0] ||
+      null;
+    this.graph.setCenterNode(centerKey);
+    if (this.graphLocalToggle) {
+      this.graph.setLocalMode(this.graphLocalToggle.checked, centerKey);
+    }
     this.graph.resize();
+    this.renderTabs();
+    this.saveWorkspaceSession();
   }
 
   resolveAssetSrcSync(src) {
@@ -3788,6 +4103,23 @@ class ZenApp {
     return '';
   }
 
+  async resolveAssetSrcAsync(src) {
+    if (!src) return '';
+    if (src.startsWith('http') || src.startsWith('data:')) return src;
+    const cached = this.imageAssetCache.get(src) || this.browserAssets[src];
+    if (cached) return cached;
+    if (this.isTauri && this.vaultDir) {
+      try {
+        const dataUri = await this.invoke('read_image_asset', { vaultDir: this.vaultDir, relPath: src });
+        this.imageAssetCache.set(src, dataUri);
+        return dataUri;
+      } catch {
+        return '';
+      }
+    }
+    return '';
+  }
+
   toggleSplitMode(targetKey = null) {
     if (this.splitActive && !targetKey) {
       this.closeSplitMode();
@@ -3796,53 +4128,327 @@ class ZenApp {
         targetKey ||
         this.splitNote ||
         Object.keys(this.notes).find(k => k !== this.activeNote) ||
-        this.activeNote;
-      if (fallback) this.openSplitMode(fallback);
+        this.activeNote ||
+        '__blank__';
+      if (fallback) this.openSplitMode(fallback, { focus: true });
     }
   }
 
-  openSplitMode(noteKey) {
-    if (!noteKey || !this.notes[noteKey] || !this.secondaryPane) return;
+  openSplitMode(noteKey, opts = {}) {
+    if (!this.secondaryPane) return;
+    if (!noteKey) noteKey = '__blank__';
+    if (noteKey !== '__blank__' && noteKey !== '__graph__' && !this.notes[noteKey]) {
+      return;
+    }
+
     this.splitActive = true;
-    this.splitNote = noteKey;
     this.secondaryPane.classList.remove('hidden');
     this.splitResizer?.classList.remove('hidden');
-    this.renderSplitNoteSelect();
-    if (this.splitEditor) {
-      this.splitEditor.value = this.notes[noteKey].content;
+
+    if (noteKey === '__blank__') {
+      if (!this.splitTabs.includes('__blank__')) this.splitTabs.push('__blank__');
+      this.splitNote = '__blank__';
+      this.openBlankTab({ pane: 'secondary' });
+    } else if (noteKey === '__graph__') {
+      if (!this.splitTabs.includes('__graph__')) this.splitTabs.push('__graph__');
+      this.splitNote = '__graph__';
+      this.openGraphView('secondary');
+    } else {
+      if (this.splitTabs.includes(noteKey)) {
+        // already open
+      } else if (!opts.newTab && this.splitNote && this.splitTabs.includes(this.splitNote)) {
+        const idx = this.splitTabs.indexOf(this.splitNote);
+        this.splitTabs[idx] = noteKey;
+      } else {
+        this.splitTabs.push(noteKey);
+      }
+      this.splitNote = noteKey;
+      this.splitBlankTabView?.classList.add('hidden');
+      this.splitGraphViewPanel?.classList.add('hidden');
+      this.splitNoteHeaderEl?.classList.remove('hidden');
+      if (this.splitEditor) {
+        this.splitEditor.value = this.notes[noteKey].content;
+      }
+      this.updateSplitNoteHeader();
+      this.renderSplitTabs();
+      this.applySplitModeUI();
     }
-    this.applySplitModeUI();
+
+    if (opts.focus !== false) {
+      this.setFocusedPane('secondary');
+    }
     if (this.graph && !this.graphViewPanel.classList.contains('hidden')) {
       this.graph.resize();
     }
+    if (this.splitGraph && !this.splitGraphViewPanel?.classList.contains('hidden')) {
+      this.splitGraph.resize();
+    }
+    this.saveWorkspaceSession();
+  }
+
+  async openNoteInSecondary(targetOrKey, opts = {}) {
+    const initialContent = opts.initialContent ?? null;
+    const explicitFolder = opts.folder;
+    let noteKey = null;
+    if (this.notes[targetOrKey]) {
+      noteKey = targetOrKey;
+    } else if (typeof explicitFolder === 'string') {
+      const baseTitle = opts.title || targetOrKey.replace(/\.md$/i, '').split('/').pop();
+      const candidate = this.makeRelPath(baseTitle, explicitFolder);
+      if (this.notes[candidate]) noteKey = candidate;
+    } else {
+      noteKey = this.resolveNoteKey(targetOrKey);
+    }
+
+    if (!noteKey) {
+      let folderRelPath = explicitFolder ?? '';
+      let title = opts.title || targetOrKey.replace(/\.md$/i, '');
+      if (!explicitFolder && title.includes('/')) {
+        const parts = title.split('/').filter(Boolean);
+        title = parts.pop() || 'Untitled';
+        folderRelPath = parts.join('/');
+      }
+      noteKey = this.makeRelPath(title, folderRelPath);
+      const content = initialContent ?? `# ${title}\n\nStart writing here...\n`;
+      const { outlinks, tags } = this.parseMetadata(content);
+      const now = Math.floor(Date.now() / 1000);
+      if (this.isTauri && this.vaultDir) {
+        try {
+          const filePath = await this.invoke('create_note', {
+            vaultDir: this.vaultDir,
+            title,
+            folderRelPath: folderRelPath || null
+          });
+          await this.invoke('save_note', { filePath, content });
+          this.notes[noteKey] = {
+            title,
+            filePath,
+            relPath: noteKey,
+            folder: folderRelPath,
+            modified: now,
+            content,
+            outlinks,
+            backlinks: [],
+            tags
+          };
+          if (folderRelPath) this.addFolderAncestors(folderRelPath);
+          this.scheduleGitSnapshot(title);
+        } catch (err) {
+          console.error(`Failed to create note '${title}':`, err);
+          return;
+        }
+      } else {
+        this.notes[noteKey] = {
+          title,
+          folder: folderRelPath,
+          relPath: noteKey,
+          modified: now,
+          content,
+          outlinks,
+          backlinks: [],
+          tags
+        };
+        if (folderRelPath) this.addFolderAncestors(folderRelPath);
+        this.recordBrowserSnapshot(noteKey, content);
+        this.persistBrowserVault();
+      }
+      this.updateGraphLinks();
+      this.renderFileList();
+      this.renderCalendar();
+    } else if (this.isTauri && this.notes[noteKey].filePath && !this.pendingSaves.has(noteKey)) {
+      try {
+        const diskContent = await this.invoke('read_note', {
+          filePath: this.notes[noteKey].filePath
+        });
+        this.notes[noteKey].content = diskContent;
+        const { outlinks, tags } = this.parseMetadata(diskContent);
+        this.notes[noteKey].outlinks = outlinks;
+        this.notes[noteKey].tags = tags;
+        this.updateGraphLinks();
+      } catch (err) {
+        console.error(`Failed to read note '${noteKey}':`, err);
+      }
+    }
+
+    this.recordRecentNote(noteKey);
+    this.openSplitMode(noteKey, { newTab: Boolean(opts.newTab), focus: true });
+  }
+
+  closeSplitTab(noteKey) {
+    this.splitTabs = this.splitTabs.filter(t => t !== noteKey);
+    if (this.splitTabs.length === 0) {
+      this.closeSplitMode();
+      return;
+    }
+    if (this.splitNote === noteKey) {
+      const next = this.splitTabs[this.splitTabs.length - 1];
+      this.openSplitMode(next, { newTab: true, focus: this.focusedPane === 'secondary' });
+      return;
+    }
+    this.renderSplitTabs();
     this.saveWorkspaceSession();
   }
 
   closeSplitMode() {
     this.splitActive = false;
+    this.splitTabs = [];
+    this.splitNote = null;
     this.secondaryPane?.classList.add('hidden');
     this.splitResizer?.classList.add('hidden');
     if (this.primaryPane) this.primaryPane.style.flex = '1';
+    this.setFocusedPane('primary');
     if (this.graph && !this.graphViewPanel.classList.contains('hidden')) {
       this.graph.resize();
     }
     this.saveWorkspaceSession();
   }
 
-  renderSplitNoteSelect() {
-    if (!this.splitNoteSelect) return;
-    this.splitNoteSelect.innerHTML = '';
-    for (const [key, note] of Object.entries(this.notes)) {
-      const opt = document.createElement('option');
-      opt.value = key;
-      opt.textContent = note.folder ? `${note.folder}/${note.title}` : note.title;
-      if (key === this.splitNote) opt.selected = true;
-      this.splitNoteSelect.appendChild(opt);
+  renderSplitTabs() {
+    if (!this.splitTabsContainerEl) return;
+    this.splitTabsContainerEl.innerHTML = '';
+    this.splitTabs.forEach((noteKey, idx) => {
+      const isBlank = noteKey === '__blank__';
+      const isGraph = noteKey === '__graph__';
+      const note = isBlank || isGraph ? null : this.notes[noteKey];
+      const displayTitle = isBlank
+        ? 'New Tab'
+        : isGraph
+        ? '🕸️ Graph View'
+        : note
+        ? note.title
+        : noteKey.replace(/\.md$/i, '');
+
+      const tab = document.createElement('div');
+      tab.className = `tab ${this.splitNote === noteKey ? 'active' : ''}`;
+      tab.title = isBlank ? 'New Blank Tab' : isGraph ? 'Knowledge Graph' : noteKey;
+      tab.draggable = true;
+      tab.innerHTML = `
+        <span>${this.escapeHtml(displayTitle)}</span>
+        <span class="tab-close" title="Close tab">×</span>
+      `;
+
+      tab.addEventListener('click', e => {
+        this.setFocusedPane('secondary');
+        if (e.target.classList.contains('tab-close')) {
+          this.closeSplitTab(noteKey);
+        } else {
+          this.openSplitMode(noteKey, { newTab: true, focus: true });
+        }
+      });
+
+      tab.addEventListener('auxclick', e => {
+        if (e.button === 1) {
+          e.preventDefault();
+          this.closeSplitTab(noteKey);
+        }
+      });
+
+      tab.addEventListener('contextmenu', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.showContextMenu(e.clientX, e.clientY, { type: 'tab', key: noteKey, pane: 'secondary' });
+      });
+
+      tab.addEventListener('dragstart', e => {
+        tab.classList.add('tab-dragging');
+        e.dataTransfer.effectAllowed = 'move';
+        e.dataTransfer.setData('text/zen-split-tab', String(idx));
+      });
+      tab.addEventListener('dragend', () => {
+        tab.classList.remove('tab-dragging');
+        this.splitTabsContainerEl.querySelectorAll('.tab').forEach(t => {
+          t.classList.remove('tab-drop-before', 'tab-drop-after');
+        });
+      });
+      tab.addEventListener('dragover', e => {
+        if (!e.dataTransfer.types.includes('text/zen-split-tab')) return;
+        e.preventDefault();
+        const rect = tab.getBoundingClientRect();
+        const isBefore = e.clientX < rect.left + rect.width / 2;
+        tab.classList.toggle('tab-drop-before', isBefore);
+        tab.classList.toggle('tab-drop-after', !isBefore);
+      });
+      tab.addEventListener('dragleave', () => {
+        tab.classList.remove('tab-drop-before', 'tab-drop-after');
+      });
+      tab.addEventListener('drop', e => {
+        const fromRaw = e.dataTransfer.getData('text/zen-split-tab');
+        if (fromRaw === '') return;
+        e.preventDefault();
+        tab.classList.remove('tab-drop-before', 'tab-drop-after');
+        const fromIdx = parseInt(fromRaw, 10);
+        if (Number.isNaN(fromIdx) || fromIdx === idx) return;
+        const rect = tab.getBoundingClientRect();
+        const isBefore = e.clientX < rect.left + rect.width / 2;
+        const [moved] = this.splitTabs.splice(fromIdx, 1);
+        let toIdx = fromIdx < idx ? idx - 1 : idx;
+        if (!isBefore) toIdx++;
+        this.splitTabs.splice(toIdx, 0, moved);
+        this.renderSplitTabs();
+        this.saveWorkspaceSession();
+      });
+
+      this.splitTabsContainerEl.appendChild(tab);
+    });
+  }
+
+  updateSplitNoteHeader() {
+    if (!this.splitNote || !this.notes[this.splitNote]) {
+      this.splitNoteHeaderEl?.classList.add('hidden');
+      return;
+    }
+    this.splitNoteHeaderEl?.classList.remove('hidden');
+    const note = this.notes[this.splitNote];
+    if (this.splitNoteTitleInput && document.activeElement !== this.splitNoteTitleInput) {
+      this.splitNoteTitleInput.value = note.title;
+    }
+    if (this.splitBreadcrumbsEl) {
+      this.splitBreadcrumbsEl.innerHTML = '';
+      const vaultCrumb = document.createElement('span');
+      vaultCrumb.className = 'breadcrumb-item';
+      vaultCrumb.textContent = this.vaultLabel?.textContent || 'Zen Vault';
+      vaultCrumb.addEventListener('click', () => this.openBlankTab({ pane: 'secondary' }));
+      this.splitBreadcrumbsEl.appendChild(vaultCrumb);
+
+      const folderParts = (note.folder || '').split('/').filter(Boolean);
+      for (const part of folderParts) {
+        const sep = document.createElement('span');
+        sep.className = 'breadcrumb-sep';
+        sep.textContent = '/';
+        this.splitBreadcrumbsEl.appendChild(sep);
+        const fCrumb = document.createElement('span');
+        fCrumb.className = 'breadcrumb-item';
+        fCrumb.textContent = part;
+        this.splitBreadcrumbsEl.appendChild(fCrumb);
+      }
+      const sep = document.createElement('span');
+      sep.className = 'breadcrumb-sep';
+      sep.textContent = '/';
+      this.splitBreadcrumbsEl.appendChild(sep);
+      const cur = document.createElement('span');
+      cur.className = 'breadcrumb-item current';
+      cur.textContent = note.title;
+      this.splitBreadcrumbsEl.appendChild(cur);
+    }
+    if (this.splitPropertiesBarEl) {
+      this.splitPropertiesBarEl.innerHTML = '';
+      const { props } = this.parseFrontmatter(note.content);
+      for (const [k, v] of Object.entries(props)) {
+        const chip = document.createElement('span');
+        chip.className = 'prop-chip';
+        chip.innerHTML = `<span class="prop-key">${this.escapeHtml(k)}:</span> <span class="prop-val">${this.escapeHtml(Array.isArray(v) ? v.join(', ') : String(v))}</span>`;
+        this.splitPropertiesBarEl.appendChild(chip);
+      }
     }
   }
 
-  applySplitModeUI() {
-    if (this.splitMode === 'view') {
+  applySplitModeUI({ focusEditor = false } = {}) {
+    if (!this.splitNote || this.splitNote === '__blank__' || this.splitNote === '__graph__') {
+      if (this.splitModeBtn) this.splitModeBtn.textContent = 'View';
+      return;
+    }
+    const mode = this.getPaneNoteMode('secondary', this.splitNote);
+    if (mode === 'view') {
       this.renderSplitMarkdown();
       this.splitEditorView?.classList.add('hidden');
       this.splitRenderedView?.classList.remove('hidden');
@@ -3851,6 +4457,7 @@ class ZenApp {
       this.splitEditorView?.classList.remove('hidden');
       this.splitRenderedView?.classList.add('hidden');
       if (this.splitModeBtn) this.splitModeBtn.textContent = 'View';
+      if (focusEditor) this.splitEditor?.focus();
     }
   }
 
@@ -3858,7 +4465,6 @@ class ZenApp {
     if (!this.splitMarkdownOutput || !this.splitNote || !this.notes[this.splitNote]) return;
     const savedHtml = this.markdownOutput.innerHTML;
     const savedVal = this.markdownInput.value;
-    // Temporarily render using existing markdown engine
     const prevActive = this.activeNote;
     this.activeNote = this.splitNote;
     this.markdownInput.value = this.notes[this.splitNote].content;
@@ -3882,8 +4488,13 @@ class ZenApp {
     if (key === this.activeNote && this.markdownInput.value !== content) {
       this.markdownInput.value = content;
       if (!this.isEditMode) this.renderMarkdown();
+      this.updateStats();
+      this.renderPropertiesBar();
     }
+    this.updateSplitNoteHeader();
     this.updateGraphLinks();
+    this.renderRightSidebar();
+    this.renderGlobalTags();
     if (this.isTauri && note.filePath) {
       this.scheduleDiskSave(key, note.filePath, content);
     } else {
@@ -3892,14 +4503,39 @@ class ZenApp {
     }
   }
 
-  openSplitNoteByTarget(target) {
+  openSplitNoteByTarget(target, opts = {}) {
     const key = this.resolveNoteKey(target);
-    if (key) this.openSplitMode(key);
+    if (key) {
+      this.openSplitMode(key, { newTab: Boolean(opts?.newTab), focus: true });
+    } else {
+      this.openNoteInSecondary(target, { newTab: Boolean(opts?.newTab) });
+    }
   }
 
-  hideGraph() {
+  hideGraph(pane = 'primary') {
+    if (pane === 'secondary') {
+      this.splitGraphViewPanel?.classList.add('hidden');
+      this.splitGraph?.stopAnimation();
+      this.closeSplitTab('__graph__');
+      return;
+    }
     this.graphViewPanel.classList.add('hidden');
     this.graph?.stopAnimation();
+    if (this.activeNote === '__graph__') {
+      this.openTabs = this.openTabs.filter(t => t !== '__graph__');
+      this.activeNote = this.openTabs[this.openTabs.length - 1] || null;
+      this.renderTabs();
+      if (this.activeNote === '__blank__') {
+        this.openBlankTab({ pane: 'primary' });
+        return;
+      }
+      if (this.activeNote && this.notes[this.activeNote]) {
+        this.openNote(this.activeNote, { newTab: true, pane: 'primary', forcePrimary: true });
+        return;
+      }
+      this.renderEmptyEditorState();
+      return;
+    }
     if (this.activeNote === '__blank__') {
       this.blankTabView?.classList.remove('hidden');
       return;
@@ -3912,6 +4548,639 @@ class ZenApp {
     } else {
       this.renderedView.classList.remove('hidden');
     }
+  }
+
+  // =========================================================================
+  // Step 3: In-Note Find & Replace (Ctrl+F / Ctrl+H)
+  // =========================================================================
+
+  _getFindEls(pane) {
+    const p = pane === 'secondary' ? 'secondary' : 'primary';
+    return {
+      bar: document.getElementById(`${p}-find-bar`),
+      input: document.getElementById(`${p}-find-input`),
+      count: document.getElementById(`${p}-find-count`),
+      caseBtn: document.getElementById(`${p}-find-case-btn`),
+      prevBtn: document.getElementById(`${p}-find-prev-btn`),
+      nextBtn: document.getElementById(`${p}-find-next-btn`),
+      toggleReplaceBtn: document.getElementById(`${p}-find-toggle-replace-btn`),
+      closeBtn: document.getElementById(`${p}-find-close-btn`),
+      replaceRow: document.getElementById(`${p}-replace-row`),
+      replaceInput: document.getElementById(`${p}-replace-input`),
+      replaceBtn: document.getElementById(`${p}-replace-btn`),
+      replaceAllBtn: document.getElementById(`${p}-replace-all-btn`)
+    };
+  }
+
+  openFindBar(pane = null, { replace = false } = {}) {
+    const p = pane || this.focusedPane || 'primary';
+    if (p === 'secondary' && !this.splitActive) return;
+    const noteKey = p === 'secondary' ? this.splitNote : this.activeNote;
+    if (!noteKey || noteKey === '__blank__' || noteKey === '__graph__') return;
+
+    const els = this._getFindEls(p);
+    if (!els.bar || !els.input) return;
+    const st = this.findState[p];
+    st.open = true;
+    if (replace) st.replaceOpen = true;
+
+    els.bar.classList.remove('hidden');
+    els.replaceRow?.classList.toggle('hidden', !st.replaceOpen);
+    els.toggleReplaceBtn?.classList.toggle('active', st.replaceOpen);
+
+    const ed = p === 'secondary' ? this.splitEditor : this.markdownInput;
+    const selected = ed ? ed.getSelectedText() : '';
+    if (selected && !selected.includes('\n') && selected.length <= 120) {
+      els.input.value = selected;
+    }
+    els.input.focus();
+    els.input.select();
+    this.runFind(p);
+  }
+
+  closeFindBar(pane = null) {
+    const p = pane || this.focusedPane || 'primary';
+    const els = this._getFindEls(p);
+    const st = this.findState[p];
+    st.open = false;
+    st.matches = [];
+    st.index = -1;
+    els.bar?.classList.add('hidden');
+    this._clearViewFindHighlights(p);
+  }
+
+  _clearViewFindHighlights(pane) {
+    const outputEl = pane === 'secondary' ? this.splitMarkdownOutput : this.markdownOutput;
+    if (!outputEl) return;
+    const marks = outputEl.querySelectorAll('mark.find-highlight');
+    if (marks.length === 0) return;
+    marks.forEach(m => {
+      const parent = m.parentNode;
+      if (parent) {
+        parent.replaceChild(document.createTextNode(m.textContent), m);
+        parent.normalize();
+      }
+    });
+  }
+
+  runFind(pane = 'primary') {
+    const els = this._getFindEls(pane);
+    const st = this.findState[pane];
+    if (!els.input || !els.count) return;
+    const query = els.input.value;
+    const noteKey = pane === 'secondary' ? this.splitNote : this.activeNote;
+    const mode = this.getPaneNoteMode(pane, noteKey);
+
+    this._clearViewFindHighlights(pane);
+    st.matches = [];
+    st.index = -1;
+
+    if (!query || !noteKey || !this.notes[noteKey]) {
+      els.count.textContent = '0 / 0';
+      return;
+    }
+
+    if (mode === 'view') {
+      const outputEl = pane === 'secondary' ? this.splitMarkdownOutput : this.markdownOutput;
+      if (!outputEl) return;
+      const flags = st.caseSensitive ? 'g' : 'gi';
+      const re = new RegExp(this.escapeRegExp(query), flags);
+      const walker = document.createTreeWalker(outputEl, NodeFilter.SHOW_TEXT, null);
+      const textNodes = [];
+      let node;
+      while ((node = walker.nextNode())) {
+        if (node.nodeValue && re.test(node.nodeValue)) {
+          textNodes.push(node);
+        }
+        re.lastIndex = 0;
+      }
+      for (const tNode of textNodes) {
+        const val = tNode.nodeValue;
+        const frag = document.createDocumentFragment();
+        let lastIdx = 0;
+        let m;
+        re.lastIndex = 0;
+        while ((m = re.exec(val)) !== null) {
+          if (m.index > lastIdx) {
+            frag.appendChild(document.createTextNode(val.slice(lastIdx, m.index)));
+          }
+          const mark = document.createElement('mark');
+          mark.className = 'find-highlight';
+          mark.textContent = m[0];
+          frag.appendChild(mark);
+          st.matches.push(mark);
+          lastIdx = m.index + m[0].length;
+          if (m[0].length === 0) break;
+        }
+        if (lastIdx < val.length) {
+          frag.appendChild(document.createTextNode(val.slice(lastIdx)));
+        }
+        tNode.parentNode.replaceChild(frag, tNode);
+      }
+      if (st.matches.length > 0) {
+        st.index = 0;
+        this._activateFindMatch(pane);
+      } else {
+        els.count.textContent = '0 / 0';
+      }
+      return;
+    }
+
+    const ed = pane === 'secondary' ? this.splitEditor : this.markdownInput;
+    const text = ed ? ed.value : this.notes[noteKey].content;
+    const haystack = st.caseSensitive ? text : text.toLowerCase();
+    const needle = st.caseSensitive ? query : query.toLowerCase();
+    let idx = 0;
+    while ((idx = haystack.indexOf(needle, idx)) !== -1) {
+      st.matches.push({ start: idx, end: idx + needle.length });
+      idx += Math.max(needle.length, 1);
+    }
+
+    if (st.matches.length > 0) {
+      st.index = 0;
+      this._activateFindMatch(pane);
+    } else {
+      els.count.textContent = '0 / 0';
+    }
+  }
+
+  _activateFindMatch(pane) {
+    const els = this._getFindEls(pane);
+    const st = this.findState[pane];
+    if (st.matches.length === 0 || st.index < 0) {
+      if (els.count) els.count.textContent = '0 / 0';
+      return;
+    }
+    if (els.count) els.count.textContent = `${st.index + 1} / ${st.matches.length}`;
+
+    const noteKey = pane === 'secondary' ? this.splitNote : this.activeNote;
+    const mode = this.getPaneNoteMode(pane, noteKey);
+    if (mode === 'view') {
+      st.matches.forEach((m, i) => m.classList.toggle('current', i === st.index));
+      const curMark = st.matches[st.index];
+      curMark?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      return;
+    }
+
+    const ed = pane === 'secondary' ? this.splitEditor : this.markdownInput;
+    const match = st.matches[st.index];
+    if (ed && match) {
+      const { line } = ed._globalToLineCol(match.start);
+      ed.scrollToLine(line);
+      ed.setSelectionOffsets(match.start, match.end);
+    }
+  }
+
+  jumpFindMatch(pane = 'primary', delta = 1) {
+    const st = this.findState[pane];
+    if (!st || st.matches.length === 0) return;
+    st.index = (st.index + delta + st.matches.length) % st.matches.length;
+    this._activateFindMatch(pane);
+  }
+
+  replaceCurrentMatch(pane = 'primary') {
+    const els = this._getFindEls(pane);
+    const st = this.findState[pane];
+    if (!els.input || !els.replaceInput || st.matches.length === 0 || st.index < 0) return;
+    const noteKey = pane === 'secondary' ? this.splitNote : this.activeNote;
+    if (!noteKey || !this.notes[noteKey]) return;
+    const mode = this.getPaneNoteMode(pane, noteKey);
+    const replaceWith = els.replaceInput.value;
+
+    if (mode === 'view') {
+      const flags = st.caseSensitive ? '' : 'i';
+      const re = new RegExp(this.escapeRegExp(els.input.value), flags);
+      const updated = this.notes[noteKey].content.replace(re, replaceWith);
+      const ed = pane === 'secondary' ? this.splitEditor : this.markdownInput;
+      if (ed) ed.value = updated;
+      if (pane === 'secondary') {
+        this.saveSplitNote();
+        this.renderSplitMarkdown();
+      } else {
+        this.saveCurrentNote();
+        this.renderMarkdown();
+      }
+      this.runFind(pane);
+      return;
+    }
+
+    const ed = pane === 'secondary' ? this.splitEditor : this.markdownInput;
+    const match = st.matches[st.index];
+    if (ed && match) {
+      ed._spliceContent(match.start, match.end, replaceWith);
+      this.runFind(pane);
+    }
+  }
+
+  replaceAllMatches(pane = 'primary') {
+    const els = this._getFindEls(pane);
+    const st = this.findState[pane];
+    if (!els.input || !els.replaceInput || !els.input.value) return;
+    const noteKey = pane === 'secondary' ? this.splitNote : this.activeNote;
+    if (!noteKey || !this.notes[noteKey]) return;
+    const flags = st.caseSensitive ? 'g' : 'gi';
+    const re = new RegExp(this.escapeRegExp(els.input.value), flags);
+    const replaceWith = els.replaceInput.value;
+    const ed = pane === 'secondary' ? this.splitEditor : this.markdownInput;
+    const currentText = ed ? ed.value : this.notes[noteKey].content;
+    const updated = currentText.replace(re, replaceWith);
+    if (updated === currentText) return;
+    if (ed) {
+      ed.value = updated;
+    }
+    if (pane === 'secondary') {
+      this.saveSplitNote();
+      if (this.getPaneNoteMode('secondary', noteKey) === 'view') this.renderSplitMarkdown();
+    } else {
+      this.saveCurrentNote();
+      if (!this.isEditMode) this.renderMarkdown();
+    }
+    this.runFind(pane);
+  }
+
+  // =========================================================================
+  // Step 4: Command Palette (> in Quick Switcher / Ctrl+Shift+P)
+  // =========================================================================
+
+  getCommandPaletteCommands() {
+    return [
+      {
+        id: 'toggle-theme',
+        label: 'Toggle Theme (Dark / Warm Parchment)',
+        keywords: 'theme dark light parchment appearance',
+        shortcut: '',
+        action: () => this.toggleTheme()
+      },
+      {
+        id: 'toggle-split',
+        label: 'Toggle Split Pane',
+        keywords: 'split pane view tab group',
+        shortcut: 'Alt+Shift+\\',
+        action: () => this.toggleSplitMode()
+      },
+      {
+        id: 'toggle-mode',
+        label: 'Toggle View / Edit Mode',
+        keywords: 'view edit preview mode toggle',
+        shortcut: 'Ctrl+E',
+        action: () => this.toggleViewMode()
+      },
+      {
+        id: 'open-graph',
+        label: 'Open Graph View',
+        keywords: 'graph knowledge network links',
+        shortcut: '',
+        action: () => this.openGraphView()
+      },
+      {
+        id: 'git-snapshot',
+        label: 'Create Git Snapshot',
+        keywords: 'git snapshot commit backup version',
+        shortcut: '',
+        action: () => this.runGitSnapshot(this.getFocusedNoteKey())
+      },
+      {
+        id: 'export-html',
+        label: 'Export Note as Standalone HTML',
+        keywords: 'export html save share webpage',
+        shortcut: '',
+        action: () => this.exportNoteAsHtml()
+      },
+      {
+        id: 'print-pdf',
+        label: 'Print / Export PDF',
+        keywords: 'print pdf export',
+        shortcut: 'Ctrl+P',
+        action: () => {
+          const key = this.getFocusedNoteKey();
+          if (key && this.notes[key] && this.isEditMode && this.focusedPane === 'primary') {
+            this.applyModeUI('view');
+          }
+          setTimeout(() => window.print(), 60);
+        }
+      },
+      {
+        id: 'toggle-left-sidebar',
+        label: 'Toggle Left Sidebar',
+        keywords: 'sidebar files calendar toggle',
+        shortcut: 'Ctrl+\\',
+        action: () => this.toggleLeftSidebar()
+      },
+      {
+        id: 'toggle-right-sidebar',
+        label: 'Toggle Right Sidebar (Inspector)',
+        keywords: 'sidebar inspector outline backlinks history',
+        shortcut: 'Ctrl+Shift+\\',
+        action: () => this.toggleRightSidebar()
+      },
+      {
+        id: 'find-in-note',
+        label: 'Find in Note',
+        keywords: 'find search note',
+        shortcut: 'Ctrl+F',
+        action: () => this.openFindBar(this.focusedPane, { replace: false })
+      },
+      {
+        id: 'find-replace-note',
+        label: 'Find & Replace in Note',
+        keywords: 'find replace note',
+        shortcut: 'Ctrl+H',
+        action: () => this.openFindBar(this.focusedPane, { replace: true })
+      },
+      {
+        id: 'new-note',
+        label: 'New Quick Note',
+        keywords: 'new create note',
+        shortcut: 'Ctrl+N',
+        action: async () => {
+          const newName = this.getTimestampName();
+          await this.openNote(newName);
+          this.getFocusedEditor()?.focus();
+        }
+      },
+      {
+        id: 'daily-note',
+        label: "Open Today's Daily Note",
+        keywords: 'daily today journal',
+        shortcut: '',
+        action: () => this.openDailyNoteForDate(this.getTodayDateString())
+      },
+      {
+        id: 'new-from-template',
+        label: 'New Note from Template',
+        keywords: 'template meeting study guide',
+        shortcut: '',
+        action: () => this.openTemplatePicker({ mode: 'new' })
+      }
+    ];
+  }
+
+  // =========================================================================
+  // Step 5: Standalone HTML Export
+  // =========================================================================
+
+  async exportNoteAsHtml(noteKey = null) {
+    const key = noteKey || this.getFocusedNoteKey();
+    if (!key || !this.notes[key]) {
+      if (this.statusTime) this.statusTime.textContent = 'Open a note to export';
+      return;
+    }
+    const note = this.notes[key];
+
+    // Pre-resolve any embedded assets/ images in markdown
+    const imgRegex = /!\[[^\]]*\]\(([^)]+)\)/g;
+    let m;
+    while ((m = imgRegex.exec(note.content)) !== null) {
+      const src = m[1].trim();
+      if (src && !src.startsWith('http') && !src.startsWith('data:')) {
+        await this.resolveAssetSrcAsync(src);
+      }
+    }
+
+    // Render note HTML using existing markdown renderer
+    const savedHtml = this.markdownOutput.innerHTML;
+    const savedVal = this.markdownInput.value;
+    const prevActive = this.activeNote;
+    this.activeNote = key;
+    this.markdownInput.value = note.content;
+    this.renderMarkdown();
+    const renderedBodyHtml = this.markdownOutput.innerHTML;
+    this.activeNote = prevActive;
+    this.markdownInput.value = savedVal;
+    this.markdownOutput.innerHTML = savedHtml;
+
+    const theme = document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+    const isLight = theme === 'light';
+    const bg = isLight ? '#f4efe6' : '#000000';
+    const surface = isLight ? '#ece4d5' : '#0a0c10';
+    const elevated = isLight ? '#e4dac7' : '#12151c';
+    const text = isLight ? '#1c1917' : '#f1f5f9';
+    const muted = isLight ? '#57534e' : '#94a3b8';
+    const border = isLight ? '#d6cbb8' : '#262b36';
+    const accent = isLight ? '#7c3aed' : '#c084fc';
+    const green = isLight ? '#15803d' : '#34d399';
+
+    const docHtml = `<!DOCTYPE html>
+<html lang="en" data-theme="${theme}">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>${this.escapeHtml(note.title)} — Zen Notes</title>
+  <style>
+    :root {
+      --bg: ${bg};
+      --surface: ${surface};
+      --elevated: ${elevated};
+      --text: ${text};
+      --muted: ${muted};
+      --border: ${border};
+      --accent: ${accent};
+      --green: ${green};
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 40px 20px 64px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      line-height: 1.7;
+    }
+    main {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+    h1.export-title {
+      font-size: 2.1em;
+      margin: 0 0 20px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    h1, h2, h3, h4 { line-height: 1.3; margin-top: 1.4em; }
+    a, .wikilink { color: var(--accent); text-decoration: none; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      background: var(--elevated);
+      padding: 2px 5px;
+      border-radius: 4px;
+      font-size: 0.9em;
+    }
+    pre {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 14px;
+      overflow-x: auto;
+    }
+    pre code { background: transparent; padding: 0; }
+    blockquote, .md-blockquote {
+      border-left: 3px solid var(--accent);
+      margin: 1em 0;
+      padding: 4px 14px;
+      color: var(--muted);
+    }
+    table.md-table {
+      width: 100%;
+      border-collapse: collapse;
+      margin: 1.2em 0;
+      border: 1px solid var(--border);
+    }
+    table.md-table th, table.md-table td {
+      padding: 8px 12px;
+      border: 1px solid var(--border);
+      text-align: left;
+    }
+    table.md-table th { background: var(--surface); }
+    img { max-width: 100%; border-radius: 8px; }
+    .callout-progress-card {
+      background: var(--elevated);
+      border: 1px solid var(--border);
+      border-left: 4px solid var(--accent);
+      border-radius: 8px;
+      padding: 14px 16px;
+      margin: 1.2em 0;
+    }
+    .callout-progress-card.is-complete { border-left-color: var(--green); }
+    .callout-progress-header { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 700; margin-bottom: 8px; }
+    .callout-progress-track { width: 100%; height: 8px; background: var(--surface); border-radius: 999px; overflow: hidden; margin-bottom: 10px; }
+    .callout-progress-fill { height: 100%; background: var(--accent); }
+    .callout-progress-card.is-complete .callout-progress-fill { background: var(--green); }
+    .md-tag { color: var(--accent); font-weight: 600; }
+    @media print {
+      body { background: #ffffff; color: #111111; padding: 0; }
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <h1 class="export-title">${this.escapeHtml(note.title)}</h1>
+    <article>${renderedBodyHtml}</article>
+  </main>
+</body>
+</html>`;
+
+    const safeFileName = `${this.sanitizeTitle(note.title)}.html`;
+    if (this.isTauri && window.__TAURI__?.dialog?.save) {
+      try {
+        const dest = await window.__TAURI__.dialog.save({
+          defaultPath: safeFileName,
+          filters: [{ name: 'HTML File', extensions: ['html'] }]
+        });
+        if (!dest) return;
+        await this.invoke('export_html_file', { filePath: dest, content: docHtml });
+        if (this.statusTime) this.statusTime.textContent = `Exported ${safeFileName}`;
+        return;
+      } catch (err) {
+        console.warn('Tauri HTML save dialog failed, falling back to download:', err);
+      }
+    }
+
+    const blob = new Blob([docHtml], { type: 'text/html;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = safeFileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    if (this.statusTime) this.statusTime.textContent = `Exported ${safeFileName}`;
+  }
+
+  // =========================================================================
+  // Step 6: Note Templates (templates/ folder + built-in fallbacks)
+  // =========================================================================
+
+  getAvailableTemplates() {
+    const vaultTemplates = [];
+    const seenTitles = new Set();
+
+    for (const [key, note] of Object.entries(this.notes)) {
+      const folderLower = (note.folder || '').toLowerCase();
+      if (folderLower === 'templates' || folderLower.startsWith('templates/')) {
+        vaultTemplates.push({
+          title: note.title,
+          source: note.folder,
+          content: note.content
+        });
+        seenTitles.add(note.title.toLowerCase());
+      }
+    }
+
+    const builtIn = [
+      {
+        title: 'Meeting Notes',
+        source: 'Built-in',
+        content:
+          '# Meeting Notes — {{date}}\n\n**Attendees:** \n**Agenda:** \n\n## Discussion\n- \n\n## Action Items\n> [!progress]\n- [ ] Follow up on key decisions\n- [ ] Share summary notes\n> [!end]\n\n#meeting'
+      },
+      {
+        title: 'Study Guide',
+        source: 'Built-in',
+        content:
+          '# {{title}} — Study Guide\n\n## Core Concepts\n- \n\n## Key Questions\n- [ ] \n\n## Summary\n\n#study'
+      },
+      {
+        title: 'Project Brief',
+        source: 'Built-in',
+        content:
+          '# {{title}}\n\n**Date:** {{date}}\n**Status:** Planning\n\n## Objective\n\n## Milestones\n> [!progress]\n- [ ] Scope requirements\n- [ ] Build prototype\n- [ ] Review & ship\n> [!end]\n\n#project'
+      }
+    ];
+
+    for (const tpl of builtIn) {
+      if (!seenTitles.has(tpl.title.toLowerCase())) {
+        vaultTemplates.push(tpl);
+      }
+    }
+    return vaultTemplates;
+  }
+
+  applyTemplatePlaceholders(raw, title = 'Untitled') {
+    const today = this.getTodayDateString();
+    return (raw || '')
+      .replace(/\{\{\s*date\s*\}\}/gi, today)
+      .replace(/\{\{\s*title\s*\}\}/gi, title);
+  }
+
+  openTemplatePicker({ mode = 'new', editor = null } = {}) {
+    if (!this.templateModal || !this.templateListEl) return;
+    this._templatePickerContext = { mode, editor };
+    const templates = this.getAvailableTemplates();
+    this.templateListEl.innerHTML = '';
+
+    for (const tpl of templates) {
+      const item = document.createElement('div');
+      item.className = 'search-item';
+      const preview = tpl.content.replace(/[#>*`]/g, '').trim().slice(0, 72);
+      item.innerHTML = `
+        <span class="search-item-title">${this.escapeHtml(tpl.title)}</span>
+        <span class="search-item-preview"><span class="search-item-line">${this.escapeHtml(tpl.source)}</span>${this.escapeHtml(preview)}</span>
+      `;
+      item.addEventListener('click', async () => {
+        this.closeTemplatePicker();
+        const { mode: ctxMode, editor: ctxEd } = this._templatePickerContext;
+        if (ctxMode === 'insert' && ctxEd) {
+          const activeKey = this.getFocusedNoteKey();
+          const activeTitle = (activeKey && this.notes[activeKey]?.title) || 'Untitled';
+          const text = this.applyTemplatePlaceholders(tpl.content, activeTitle);
+          ctxEd.insertAtCursor(text);
+          ctxEd.focus();
+        } else {
+          const newTitle = `${tpl.title} ${this.getTimestampName().replace(/^Note\s+/, '')}`;
+          const content = this.applyTemplatePlaceholders(tpl.content, newTitle);
+          await this.openNote(newTitle, { initialContent: content });
+          this.getFocusedEditor()?.focus();
+        }
+      });
+      this.templateListEl.appendChild(item);
+    }
+
+    this.templateModal.classList.remove('hidden');
+  }
+
+  closeTemplatePicker() {
+    this.templateModal?.classList.add('hidden');
   }
 
   updateStats() {
@@ -3943,6 +5212,38 @@ class ZenApp {
   }
 
   runSearch(query) {
+    const rawTrimmed = query.trimStart();
+    if (rawTrimmed.startsWith('>')) {
+      const cmdQuery = rawTrimmed.slice(1).trim().toLowerCase();
+      this.searchResultsEl.innerHTML = '';
+      const commands = this.getCommandPaletteCommands().filter(cmd => {
+        if (!cmdQuery) return true;
+        return (
+          cmd.label.toLowerCase().includes(cmdQuery) ||
+          cmd.keywords.toLowerCase().includes(cmdQuery)
+        );
+      });
+      if (commands.length === 0) {
+        this.searchResultsEl.innerHTML = '<li class="empty-state">No matching commands found.</li>';
+        return;
+      }
+      commands.forEach((cmd, i) => {
+        const li = document.createElement('li');
+        li.className = `search-item search-item-cmd ${i === 0 ? 'selected' : ''}`;
+        li.dataset.cmdId = cmd.id;
+        li.innerHTML = `
+          <span class="search-item-title">⌘ ${this.escapeHtml(cmd.label)}</span>
+          ${cmd.shortcut ? `<span class="search-item-cmd-shortcut">${this.escapeHtml(cmd.shortcut)}</span>` : ''}
+        `;
+        li.addEventListener('click', () => {
+          this.closeSearchModal();
+          cmd.action();
+        });
+        this.searchResultsEl.appendChild(li);
+      });
+      return;
+    }
+
     const q = query.toLowerCase().trim();
     this.searchResultsEl.innerHTML = '';
 
@@ -4180,7 +5481,7 @@ class ZenApp {
       this.openGraphView();
     });
     document.getElementById('close-graph-btn').addEventListener('click', () => {
-      this.hideGraph();
+      this.hideGraph('primary');
     });
     this.graphSearchInput?.addEventListener('input', e => {
       this.graph?.setSearchQuery(e.target.value);
@@ -4227,6 +5528,12 @@ class ZenApp {
         const openInNewTab = e.ctrlKey || e.metaKey;
         const selected = this.searchResultsEl.querySelector('.search-item.selected');
         if (selected) {
+          if (selected.dataset.cmdId) {
+            const cmd = this.getCommandPaletteCommands().find(c => c.id === selected.dataset.cmdId);
+            this.closeSearchModal();
+            if (cmd) cmd.action();
+            return;
+          }
           const noteKey = selected.dataset.key || selected.querySelector('.search-item-title').textContent;
           const lineAttr = selected.dataset.line;
           const lineIdx = lineAttr !== undefined ? parseInt(lineAttr, 10) : undefined;
@@ -4270,31 +5577,95 @@ class ZenApp {
       }
     });
 
-    // v0.5 Blank Tab, Split Mode & Graph Controls
-    this.newTabBtn?.addEventListener('click', () => this.openBlankTab({ reuse: false }));
+    // Pane Focus Tracking
+    this.primaryPane?.addEventListener('mousedown', () => this.setFocusedPane('primary'));
+    this.primaryPane?.addEventListener('focusin', () => this.setFocusedPane('primary'));
+    this.secondaryPane?.addEventListener('mousedown', () => this.setFocusedPane('secondary'));
+    this.secondaryPane?.addEventListener('focusin', () => this.setFocusedPane('secondary'));
+
+    // Secondary Editor Context Menu & Title Rename
+    this.splitEditorContainer?.addEventListener('contextmenu', e => {
+      e.preventDefault();
+      e.stopPropagation();
+      this.setFocusedPane('secondary');
+      this.showContextMenu(e.clientX, e.clientY, { type: 'editor', editor: this.splitEditor });
+    });
+    if (this.splitNoteTitleInput) {
+      this.splitNoteTitleInput.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          this.splitNoteTitleInput.blur();
+          this.splitEditor?.focus();
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          this.splitNoteTitleInput.value = (this.splitNote && this.notes[this.splitNote]?.title) || '';
+          this.splitNoteTitleInput.blur();
+        }
+      });
+      this.splitNoteTitleInput.addEventListener('blur', () => {
+        if (this.splitNote && this.notes[this.splitNote]) {
+          this.renameNoteByTitle(this.splitNote, this.splitNoteTitleInput.value);
+        }
+      });
+    }
+
+    // Blank Tab, Split Tab Groups & Graph Controls
+    this.newTabBtn?.addEventListener('click', () => this.openBlankTab({ reuse: false, pane: 'primary' }));
+    this.splitNewTabBtn?.addEventListener('click', () => this.openBlankTab({ reuse: false, pane: 'secondary' }));
+
     document.getElementById('blank-new-note-btn')?.addEventListener('click', async () => {
       const newName = this.getTimestampName();
-      await this.openNote(newName);
+      await this.openNote(newName, { pane: 'primary' });
       this.markdownInput.focus();
     });
     document.getElementById('blank-daily-btn')?.addEventListener('click', () => {
+      this.setFocusedPane('primary');
       this.openDailyNoteForDate(this.getTodayDateString());
     });
+    document.getElementById('blank-template-btn')?.addEventListener('click', () => {
+      this.setFocusedPane('primary');
+      this.openTemplatePicker({ mode: 'new' });
+    });
     document.getElementById('blank-graph-btn')?.addEventListener('click', () => {
-      this.openGraphView();
+      this.openGraphView('primary');
     });
     document.getElementById('blank-search-btn')?.addEventListener('click', () => {
+      this.setFocusedPane('primary');
+      this.openSearchModal();
+    });
+
+    document.getElementById('split-blank-new-note-btn')?.addEventListener('click', async () => {
+      const newName = this.getTimestampName();
+      await this.openNote(newName, { pane: 'secondary' });
+      this.splitEditor?.focus();
+    });
+    document.getElementById('split-blank-daily-btn')?.addEventListener('click', () => {
+      this.setFocusedPane('secondary');
+      this.openDailyNoteForDate(this.getTodayDateString());
+    });
+    document.getElementById('split-blank-template-btn')?.addEventListener('click', () => {
+      this.setFocusedPane('secondary');
+      this.openTemplatePicker({ mode: 'new' });
+    });
+    document.getElementById('split-blank-graph-btn')?.addEventListener('click', () => {
+      this.openGraphView('secondary');
+    });
+    document.getElementById('split-blank-search-btn')?.addEventListener('click', () => {
+      this.setFocusedPane('secondary');
       this.openSearchModal();
     });
 
     this.splitToggleBtn?.addEventListener('click', () => this.toggleSplitMode());
     this.splitCloseBtn?.addEventListener('click', () => this.closeSplitMode());
-    this.splitNoteSelect?.addEventListener('change', e => this.openSplitMode(e.target.value));
-    this.splitModeBtn?.addEventListener('click', () => {
-      this.splitMode = this.splitMode === 'edit' ? 'view' : 'edit';
-      this.applySplitModeUI();
-    });
+    this.splitModeBtn?.addEventListener('click', () => this.toggleViewMode('secondary'));
 
+    this.graphLocalToggle?.addEventListener('change', e => {
+      const centerKey =
+        (this.splitActive && this.splitNote && this.notes[this.splitNote] ? this.splitNote : null) ||
+        Object.keys(this.notes)[0] ||
+        null;
+      this.graph?.setLocalMode(e.target.checked, this.graph.centerNodeId || centerKey);
+    });
     this.graphOrphansToggle?.addEventListener('change', e => {
       this.graph?.setShowOrphans(e.target.checked);
     });
@@ -4306,6 +5677,75 @@ class ZenApp {
     });
     this.graphFitBtn?.addEventListener('click', () => {
       this.graph?.zoomToFit();
+    });
+
+    document.getElementById('split-close-graph-btn')?.addEventListener('click', () => {
+      this.hideGraph('secondary');
+    });
+    this.splitGraphSearchInput?.addEventListener('input', e => {
+      this.splitGraph?.setSearchQuery(e.target.value);
+    });
+    this.splitGraphLocalToggle?.addEventListener('change', e => {
+      const centerKey =
+        (this.activeNote && this.notes[this.activeNote] ? this.activeNote : null) ||
+        Object.keys(this.notes)[0] ||
+        null;
+      this.splitGraph?.setLocalMode(e.target.checked, this.splitGraph.centerNodeId || centerKey);
+    });
+    this.splitGraphOrphansToggle?.addEventListener('change', e => {
+      this.splitGraph?.setShowOrphans(e.target.checked);
+    });
+    this.splitGraphRepelSlider?.addEventListener('input', e => {
+      this.splitGraph?.setPhysicsParams({ repelStrength: parseFloat(e.target.value) });
+    });
+    this.splitGraphDistSlider?.addEventListener('input', e => {
+      this.splitGraph?.setPhysicsParams({ linkDistance: parseInt(e.target.value, 10) });
+    });
+    this.splitGraphFitBtn?.addEventListener('click', () => {
+      this.splitGraph?.zoomToFit();
+    });
+
+    // Find & Replace Bar Wiring (Primary & Secondary)
+    for (const p of ['primary', 'secondary']) {
+      const els = this._getFindEls(p);
+      els.input?.addEventListener('input', () => this.runFind(p));
+      els.input?.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          this.jumpFindMatch(p, e.shiftKey ? -1 : 1);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          this.closeFindBar(p);
+        }
+      });
+      els.replaceInput?.addEventListener('keydown', e => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          this.replaceCurrentMatch(p);
+        } else if (e.key === 'Escape') {
+          e.preventDefault();
+          this.closeFindBar(p);
+        }
+      });
+      els.caseBtn?.addEventListener('click', () => {
+        this.findState[p].caseSensitive = !this.findState[p].caseSensitive;
+        els.caseBtn.classList.toggle('active', this.findState[p].caseSensitive);
+        this.runFind(p);
+      });
+      els.prevBtn?.addEventListener('click', () => this.jumpFindMatch(p, -1));
+      els.nextBtn?.addEventListener('click', () => this.jumpFindMatch(p, 1));
+      els.toggleReplaceBtn?.addEventListener('click', () => {
+        this.findState[p].replaceOpen = !this.findState[p].replaceOpen;
+        els.replaceRow?.classList.toggle('hidden', !this.findState[p].replaceOpen);
+        els.toggleReplaceBtn.classList.toggle('active', this.findState[p].replaceOpen);
+      });
+      els.closeBtn?.addEventListener('click', () => this.closeFindBar(p));
+      els.replaceBtn?.addEventListener('click', () => this.replaceCurrentMatch(p));
+      els.replaceAllBtn?.addEventListener('click', () => this.replaceAllMatches(p));
+    }
+
+    this.templateModal?.addEventListener('click', e => {
+      if (e.target === this.templateModal) this.closeTemplatePicker();
     });
 
     // Global Keyboard Shortcuts
@@ -4329,6 +5769,24 @@ class ZenApp {
         this.toggleSplitMode();
         return;
       }
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        this.openSearchModal('>');
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        this.openFindBar(this.focusedPane, { replace: false });
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'h') {
+        e.preventDefault();
+        this.openFindBar(this.focusedPane, { replace: true });
+        return;
+      }
+
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'f') {
         e.preventDefault();
         this.openSearchModal();
@@ -4377,6 +5835,11 @@ class ZenApp {
         if (!this.searchModal.classList.contains('hidden')) {
           this.closeSearchModal();
         }
+        if (this.templateModal && !this.templateModal.classList.contains('hidden')) {
+          this.closeTemplatePicker();
+        }
+        if (this.findState.primary.open) this.closeFindBar('primary');
+        if (this.findState.secondary.open) this.closeFindBar('secondary');
         this.hideContextMenu();
       }
     });

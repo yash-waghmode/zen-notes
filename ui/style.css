@@ -577,7 +577,8 @@ button:hover {
 }
 
 /* Tabs Bar */
-#tab-bar {
+#tab-bar,
+.tab-bar {
   height: var(--tab-height);
   background-color: var(--bg-surface);
   border-bottom: 1px solid var(--border-subtle);
@@ -1775,13 +1776,15 @@ button:hover {
   padding: 2px 10px;
 }
 
-.lp-callout-badge {
+.lp-callout-header:not(.lp-line-active)::before {
+  content: "⚡ PROGRESS TRACKER";
   color: var(--accent-purple);
   font-weight: 800;
   letter-spacing: 0.4px;
 }
 
-.lp-callout-end-label {
+.lp-callout-end:not(.lp-line-active)::before {
+  content: "End Progress";
   color: var(--text-faint);
   font-size: 12px;
 }
@@ -2019,9 +2022,17 @@ button:hover {
 /* Split Mode Panes */
 .split-pane {
   flex: 1;
+  display: flex;
+  flex-direction: column;
   position: relative;
   min-width: 240px;
   height: 100%;
+  overflow: hidden;
+}
+
+.pane-body {
+  flex: 1;
+  position: relative;
   overflow: hidden;
 }
 
@@ -2322,4 +2333,222 @@ button:hover {
 .graph-slider-label input[type="range"] {
   width: 68px;
   accent-color: var(--accent-purple);
+}
+
+
+/* ==========================================================================
+   Zen Notes v0.6 Additions
+   ========================================================================== */
+
+/* Split Pane Focus & Compact Secondary Actions */
+#split-tab-bar .split-pane-actions {
+  padding: 0 6px;
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+#content-container:has(#secondary-pane:not(.hidden)) .split-pane.pane-focused .tab-bar {
+  box-shadow: inset 0 2px 0 var(--accent-purple);
+}
+
+#content-container:has(#secondary-pane:not(.hidden)) .split-pane:not(.pane-focused) {
+  opacity: 0.92;
+}
+
+/* Daily Note Streak Badge */
+.calendar-header-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.calendar-streak-badge {
+  font-size: 11px;
+  font-weight: 700;
+  font-family: var(--font-mono);
+  color: var(--accent-purple);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  padding: 1px 6px;
+  line-height: 1.3;
+}
+
+.calendar-streak-badge.hidden {
+  display: none;
+}
+
+/* Floating In-Note Find & Replace Bar */
+.find-bar {
+  position: absolute;
+  top: 8px;
+  right: 16px;
+  z-index: 45;
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  padding: 6px 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 310px;
+  max-width: calc(100% - 32px);
+}
+
+.find-bar.hidden,
+.find-row.hidden {
+  display: none !important;
+}
+
+.find-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.find-input {
+  flex: 1;
+  min-width: 120px;
+  background: var(--bg-pitch);
+  color: var(--text-pure);
+  border: 1px solid var(--border-subtle);
+  border-radius: 5px;
+  padding: 4px 8px;
+  font-size: 12.5px;
+  outline: none;
+}
+
+.find-input:focus {
+  border-color: var(--accent-purple);
+}
+
+.find-count {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  min-width: 42px;
+  text-align: center;
+}
+
+.find-icon-btn {
+  background: transparent;
+  border: 1px solid transparent;
+  color: var(--text-muted);
+  border-radius: 4px;
+  padding: 3px 6px;
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.find-icon-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-pure);
+}
+
+.find-icon-btn.active {
+  background: var(--bg-active);
+  border-color: var(--accent-purple);
+  color: var(--accent-purple);
+}
+
+mark.find-highlight {
+  background: rgba(192, 132, 252, 0.32);
+  color: inherit;
+  border-radius: 2px;
+  padding: 0 1px;
+}
+
+mark.find-highlight.current {
+  background: var(--accent-purple);
+  color: #ffffff;
+}
+
+/* Command Palette & Template Modal */
+.search-item-cmd-shortcut {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-muted);
+  background: var(--bg-surface-elevated);
+  border: 1px solid var(--border-subtle);
+  border-radius: 4px;
+  padding: 2px 6px;
+  margin-left: auto;
+}
+
+.template-modal-icon {
+  font-size: 17px;
+}
+
+.template-modal-heading {
+  flex: 1;
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-pure);
+}
+
+/* Clean Print-to-PDF Styling */
+@media print {
+  #top-bar,
+  #left-sidebar,
+  #right-sidebar,
+  .sidebar-resizer,
+  .tab-bar,
+  #status-bar,
+  .find-bar,
+  #blank-tab-view,
+  #graph-view-panel,
+  #split-blank-tab-view,
+  #split-graph-view-panel,
+  .prop-add-btn,
+  .prop-remove-btn,
+  #secondary-pane {
+    display: none !important;
+  }
+
+  html,
+  body,
+  #workspace,
+  #editor-pane,
+  #content-container,
+  #primary-pane,
+  .pane-body,
+  #rendered-view,
+  #editor-view {
+    height: auto !important;
+    min-height: 0 !important;
+    overflow: visible !important;
+    position: static !important;
+    display: block !important;
+    background: #ffffff !important;
+    color: #111111 !important;
+    width: 100% !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  .note-header {
+    border-bottom: 1px solid #d1d5db !important;
+    padding: 0 0 10px 0 !important;
+    margin-bottom: 16px !important;
+    background: #ffffff !important;
+  }
+
+  .note-title-input {
+    color: #111111 !important;
+  }
+
+  .markdown-body,
+  .lp-editor {
+    color: #111111 !important;
+    max-width: 100% !important;
+    padding: 0 !important;
+  }
+
+  .callout-progress-card {
+    break-inside: avoid;
+    border-color: #d1d5db !important;
+    background: #f9fafb !important;
+  }
 }

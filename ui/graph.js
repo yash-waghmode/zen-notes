@@ -27,6 +27,8 @@ class KnowledgeGraph {
 
     // Obsidian-style Graph Controls & Smooth Physics Loop
     this.showOrphans = true;
+    this.localMode = false;
+    this.centerNodeId = null;
     this.repelStrength = 1.0;
     this.linkDistance = 185;
     this.alpha = 0;
@@ -251,6 +253,23 @@ class KnowledgeGraph {
     this.render();
   }
 
+  setLocalMode(enabled, centerNodeId = null) {
+    this.localMode = Boolean(enabled);
+    if (centerNodeId !== null) {
+      this.centerNodeId = centerNodeId;
+    }
+    this.zoomToFit();
+    this.render();
+  }
+
+  setCenterNode(centerNodeId) {
+    this.centerNodeId = centerNodeId || null;
+    if (this.localMode) {
+      this.zoomToFit();
+      this.render();
+    }
+  }
+
   setPhysicsParams({ repelStrength, linkDistance } = {}) {
     if (typeof repelStrength === 'number') this.repelStrength = repelStrength;
     if (typeof linkDistance === 'number') this.linkDistance = linkDistance;
@@ -305,6 +324,11 @@ class KnowledgeGraph {
   }
 
   _isNodeVisible(node) {
+    if (this.localMode && this.centerNodeId) {
+      if (node.id === this.centerNodeId) return true;
+      const adj = this.adjacency.get(this.centerNodeId);
+      return Boolean(adj && adj.has(node.id));
+    }
     if (this.showOrphans) return true;
     const adj = this.adjacency.get(node.id);
     return adj && adj.size > 0;
@@ -525,7 +549,8 @@ class KnowledgeGraph {
       this.ctx.fillStyle = color;
       this.ctx.fill();
 
-      if (isHovered || (hasSearch && isSearchMatch)) {
+      const isLocalCenter = this.localMode && this.centerNodeId === node.id;
+      if (isHovered || isLocalCenter || (hasSearch && isSearchMatch)) {
         this.ctx.lineWidth = 2;
         this.ctx.strokeStyle = theme.labelColor;
         this.ctx.stroke();
