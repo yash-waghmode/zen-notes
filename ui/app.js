@@ -70,8 +70,14 @@ class ZenApp {
     // Browser fallback snapshot history: { [noteTitle]: Array<{ hash, short_hash, date, message, content }> }
     this.browserSnapshots = {};
 
+    this.zenMode = false;
+    this.settings = this.loadSettings();
+    this.showAssetsFolder = Boolean(this.settings.showAssetsFolder);
+    this._editingTemplateId = null;
+
     this.initTheme();
     this.initElements();
+    this.applyEditorPreferences();
     this.initResizers();
     this.initEvents();
     this.initStorage();
@@ -84,7 +90,10 @@ class ZenApp {
 
   getNoteMode(noteKey) {
     if (!noteKey) return 'edit';
-    return this.noteModes[noteKey] === 'view' ? 'view' : 'edit';
+    if (this.noteModes[noteKey]) {
+      return this.noteModes[noteKey] === 'view' ? 'view' : 'edit';
+    }
+    return this.settings?.defaultNoteMode === 'view' ? 'view' : 'edit';
   }
 
   setNoteMode(noteKey, mode) {
@@ -451,10 +460,12 @@ class ZenApp {
     if (this.chooseVaultBtn) {
       this.chooseVaultBtn.classList.add('hidden');
     }
+    const activeBV = this.getActiveBrowserVault();
     if (this.vaultLabel) {
-      this.vaultLabel.textContent = 'Zen Vault (Browser)';
+      this.vaultLabel.textContent = activeBV.name;
       this.vaultLabel.title = 'In-browser fallback storage (localStorage)';
     }
+    this.registerVault({ name: activeBV.name, path: activeBV.id, type: 'browser', id: activeBV.id });
     this.setGitStatus('Synced', 'synced', 'Browser Snapshot Sync');
 
     const loaded = this.loadBrowserVault();
@@ -463,12 +474,7 @@ class ZenApp {
       this.persistBrowserVault();
     }
 
-    for (const f of this.folders) {
-      if (!f.startsWith('_archive')) {
-        this.expandedFolders.add(f);
-      }
-    }
-
+    this.expandedFolders.clear();
     this.restoreWorkspaceSession();
     this.renderCalendar();
     this.renderFileList();
@@ -486,7 +492,7 @@ class ZenApp {
 
   loadBrowserVault() {
     try {
-      const raw = localStorage.getItem('zen_notes_browser_vault');
+      const raw = localStorage.getItem(this.getBrowserVaultStorageKey());
       if (!raw) return false;
       const parsed = JSON.parse(raw);
       if (!parsed || typeof parsed.notes !== 'object') return false;
@@ -608,6 +614,7 @@ class ZenApp {
       this.vaultLabel.textContent = folderName;
       this.vaultLabel.title = vaultDir;
     }
+    this.registerVault({ name: folderName, path: vaultDir, type: 'tauri', id: vaultDir });
 
     // Detect Git availability before initializing repo
     try {
@@ -661,11 +668,7 @@ class ZenApp {
     }
 
     this.folders = new Set(Array.isArray(folderList) ? folderList : []);
-    for (const f of this.folders) {
-      if (!f.startsWith('_archive')) {
-        this.expandedFolders.add(f);
-      }
-    }
+    this.expandedFolders.clear();
 
     const loadedNotes = {};
     await Promise.all(
@@ -866,7 +869,9 @@ class ZenApp {
       this.renderRightSidebar();
 
       if (this.graph && !this.graphViewPanel.classList.contains('hidden')) {
-        this.graph.setData(this.notes);
+        this.graph.setCustomTagColors(this.settings?.graphTagColors || {});
+    this.graph.setData(this.notes);
+    this.renderGraphLegend('primary');
       }
 
       if (this.statusTime && this.pendingSaves.size === 0) {
@@ -1068,9 +1073,11 @@ class ZenApp {
   }
 
   async openDailyNoteForDate(dateStr) {
-    const dailyTitle = `Daily ${dateStr}`;
+    const folder = (this.settings?.dailyFolder || 'Daily').trim();
+    const pattern = (this.settings?.dailyNamingPattern || 'Daily {{date}}').trim();
+    const dailyTitle = this.sanitizeTitle(pattern.replace(/\{\{\s*date\s*\}\}/gi, dateStr)) || `Daily ${dateStr}`;
     const template = `# Daily Note — ${dateStr}\n\n## Tasks\n- [ ] \n\n## Notes\n\n#daily`;
-    await this.openNote(dailyTitle, { initialContent: template, folder: 'Daily' });
+    await this.openNote(dailyTitle, { initialContent: template, folder });
   }
 
   // =========================================================================
@@ -1126,6 +1133,16 @@ class ZenApp {
     return yamlLines.join('\n') + body.replace(/^\n+/, '');
   }
 
+  isValidTag(rawTag) {
+    if (!rawTag) return false;
+    const body = rawTag.startsWith('#') ? rawTag.slice(1) : rawTag;
+    if (!body || !/[a-zA-Z]/.test(body)) return false;
+    if (/^(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8}|0{3,4}|[fF]{3,4}|(?:[0-9]+[a-fA-F]|[a-fA-F]+[0-9])[0-9a-fA-F]{1,2})$/.test(body)) {
+      return false;
+    }
+    return true;
+  }
+
   parseMetadata(content) {
     const normalized = (content || '').replace(/\r\n/g, '\n');
     const outlinks = [];
@@ -1138,7 +1155,7 @@ class ZenApp {
         const clean = rawT.trim();
         if (!clean) continue;
         const t = clean.startsWith('#') ? clean : `#${clean}`;
-        if (!tags.includes(t)) tags.push(t);
+        if (this.isValidTag(t) && !tags.includes(t)) tags.push(t);
       }
     }
 
@@ -1184,7 +1201,7 @@ class ZenApp {
 
     while ((match = tagRegex.exec(cleaned)) !== null) {
       const tag = match[1].trim();
-      if (!tags.includes(tag)) tags.push(tag);
+      if (this.isValidTag(tag) && !tags.includes(tag)) tags.push(tag);
     }
 
     return { outlinks, tags };
@@ -2508,21 +2525,7 @@ class ZenApp {
   // =========================================================================
 
   renderGlobalTags() {
-    const allTags = new Set();
-    for (const note of Object.values(this.notes)) {
-      (note.tags || []).forEach(t => allTags.add(t));
-    }
-
-    this.globalTagsEl.innerHTML = '';
-    for (const tag of allTags) {
-      const badge = document.createElement('span');
-      badge.className = 'tag-badge';
-      badge.textContent = tag;
-      badge.addEventListener('click', () => {
-        this.openSearchModal(tag);
-      });
-      this.globalTagsEl.appendChild(badge);
-    }
+    // Left-sidebar tag cloud removed in v1.1.0; tags are integrated into Quick Switcher (Ctrl+O)
   }
 
   renderTabs() {
@@ -4338,7 +4341,9 @@ class ZenApp {
         if (this.splitGraphSearchInput) {
           this.splitGraph.setSearchQuery(this.splitGraphSearchInput.value);
         }
+        this.splitGraph.setCustomTagColors(this.settings?.graphTagColors || {});
         this.splitGraph.setData(this.notes);
+        this.renderGraphLegend('secondary');
         const centerKey =
           (this.activeNote && this.notes[this.activeNote] ? this.activeNote : null) ||
           Object.keys(this.notes)[0] ||
@@ -5190,14 +5195,31 @@ class ZenApp {
       },
       {
         id: 'new-note',
-        label: 'New Quick Note',
-        keywords: 'new create note',
+        label: 'New Quick Note (New Tab)',
+        keywords: 'new create note tab',
         shortcut: 'Ctrl+N',
-        action: async () => {
-          const newName = this.getTimestampName();
-          await this.openNote(newName);
-          this.getFocusedEditor()?.focus();
-        }
+        action: () => this.createNewNote({ newTab: true })
+      },
+      {
+        id: 'zen-mode',
+        label: 'Toggle Zen / Focus Mode',
+        keywords: 'zen focus distraction free hide sidebars',
+        shortcut: 'Ctrl+Shift+Z',
+        action: () => this.toggleZenMode()
+      },
+      {
+        id: 'open-settings',
+        label: 'Open Settings',
+        keywords: 'settings preferences templates folders colors vaults',
+        shortcut: 'Ctrl+,',
+        action: () => this.openSettingsModal()
+      },
+      {
+        id: 'keyboard-shortcuts',
+        label: 'Keyboard Shortcuts Cheatsheet',
+        keywords: 'shortcuts hotkeys keybindings help',
+        shortcut: 'Ctrl+/',
+        action: () => this.openShortcutsModal()
       },
       {
         id: 'daily-note',
@@ -5395,16 +5417,30 @@ class ZenApp {
   getAvailableTemplates() {
     const vaultTemplates = [];
     const seenTitles = new Set();
+    const tplFolder = (this.settings?.templatesFolder || 'templates').trim().toLowerCase();
 
     for (const [key, note] of Object.entries(this.notes)) {
       const folderLower = (note.folder || '').toLowerCase();
-      if (folderLower === 'templates' || folderLower.startsWith('templates/')) {
+      if (tplFolder && (folderLower === tplFolder || folderLower.startsWith(`${tplFolder}/`))) {
         vaultTemplates.push({
           title: note.title,
           source: note.folder,
           content: note.content
         });
         seenTitles.add(note.title.toLowerCase());
+      }
+    }
+
+    const customList = Array.isArray(this.settings?.customTemplates) ? this.settings.customTemplates : [];
+    for (const tpl of customList) {
+      if (!tpl || !tpl.title) continue;
+      if (!seenTitles.has(tpl.title.toLowerCase())) {
+        vaultTemplates.push({
+          title: tpl.title,
+          source: 'Custom',
+          content: tpl.content || ''
+        });
+        seenTitles.add(tpl.title.toLowerCase());
       }
     }
 
@@ -5545,11 +5581,64 @@ class ZenApp {
       return;
     }
 
-    const q = query.toLowerCase().trim();
+    const raw = query.trim();
     this.searchResultsEl.innerHTML = '';
 
+    const tokens = raw ? raw.split(/\s+/) : [];
+    const tagTokens = [];
+    const wordTokens = [];
+    let activeTagPrefix = null;
+
+    tokens.forEach((tok, idx) => {
+      if (tok.startsWith('#')) {
+        const isLast = idx === tokens.length - 1 && !query.endsWith(' ');
+        if (isLast) {
+          activeTagPrefix = tok.slice(1).toLowerCase();
+        } else if (tok.length > 1) {
+          tagTokens.push(tok.slice(1).toLowerCase());
+        }
+      } else {
+        wordTokens.push(tok.toLowerCase());
+      }
+    });
+
+    const keywordQuery = wordTokens.join(' ');
+    const allTags = this.getAllTagsWithCounts();
+
+    // Show #tag autocomplete suggestions when typing a #tag token
+    if (activeTagPrefix !== null) {
+      const matchingTags = allTags.filter(item =>
+        !activeTagPrefix || item.tag.slice(1).toLowerCase().includes(activeTagPrefix)
+      );
+      if (matchingTags.length > 0) {
+        const hdr = document.createElement('li');
+        hdr.className = 'search-tag-header';
+        hdr.textContent = 'Tags';
+        this.searchResultsEl.appendChild(hdr);
+
+        matchingTags.slice(0, 8).forEach((item, idx) => {
+          const li = document.createElement('li');
+          li.className = `search-item search-tag-item ${idx === 0 ? 'selected' : ''}`;
+          li.dataset.tagInsert = item.tag;
+          li.innerHTML = `
+            <span class="search-tag-pill">${this.escapeHtml(item.tag)}</span>
+            <span class="search-tag-count">${item.count} ${item.count === 1 ? 'note' : 'notes'}</span>
+          `;
+          li.addEventListener('click', () => {
+            this.insertTagIntoSearch(item.tag);
+          });
+          this.searchResultsEl.appendChild(li);
+        });
+      }
+    }
+
     const matches = [];
-    if (!q) {
+    const effectiveTags = [...tagTokens];
+    if (activeTagPrefix && activeTagPrefix.length > 0) {
+      effectiveTags.push(activeTagPrefix);
+    }
+
+    if (!raw) {
       const prioritized = [
         ...Array.from(this.pinnedNotes),
         ...this.recentNotes
@@ -5560,29 +5649,32 @@ class ZenApp {
       }
     } else {
       for (const [noteKey, note] of Object.entries(this.notes)) {
-      const titleMatch = note.title.toLowerCase().includes(q);
-      const folderMatch = note.folder && note.folder.toLowerCase().includes(q);
-      let lineIndex = -1;
-      let lineSnippet = '';
+        const noteTagsLower = (note.tags || []).map(t => t.slice(1).toLowerCase());
+        const tagsOk = effectiveTags.every(req =>
+          noteTagsLower.some(nt => nt === req || nt.includes(req))
+        );
+        if (!tagsOk) continue;
 
-      if (q) {
-        const lines = (note.content || '').split('\n');
-        for (let idx = 0; idx < lines.length; idx++) {
-          if (lines[idx].toLowerCase().includes(q)) {
-            lineIndex = idx;
-            lineSnippet = lines[idx].trim();
-            break;
+        let lineIndex = -1;
+        let lineSnippet = '';
+        if (keywordQuery) {
+          const titleMatch = note.title.toLowerCase().includes(keywordQuery);
+          const folderMatch = note.folder && note.folder.toLowerCase().includes(keywordQuery);
+          const lines = (note.content || '').split('\n');
+          for (let idx = 0; idx < lines.length; idx++) {
+            if (lines[idx].toLowerCase().includes(keywordQuery)) {
+              lineIndex = idx;
+              lineSnippet = lines[idx].trim();
+              break;
+            }
           }
+          if (!titleMatch && !folderMatch && lineIndex === -1) continue;
         }
-      }
-
-        if (titleMatch || folderMatch || lineIndex !== -1) {
-          matches.push({ noteKey, note, lineIndex, lineSnippet });
-        }
+        matches.push({ noteKey, note, lineIndex, lineSnippet });
       }
     }
 
-    if (matches.length === 0) {
+    if (matches.length === 0 && this.searchResultsEl.children.length === 0) {
       this.searchResultsEl.innerHTML =
         '<li class="empty-state">No matching notes found. Press Enter to create.</li>';
       return;
@@ -5590,7 +5682,7 @@ class ZenApp {
 
     matches.forEach(({ noteKey, note, lineIndex, lineSnippet }, i) => {
       const li = document.createElement('li');
-      li.className = `search-item ${i === 0 ? 'selected' : ''}`;
+      li.className = `search-item ${i === 0 && !this.searchResultsEl.querySelector('.search-item.selected') ? 'selected' : ''}`;
       li.dataset.key = noteKey;
       if (lineIndex >= 0) li.dataset.line = String(lineIndex);
 
@@ -5770,11 +5862,9 @@ class ZenApp {
       await this.openDailyNoteForDate(today);
     });
 
-    // New Note (Zero Fatigue Auto-Name)
-    document.getElementById('new-note-btn').addEventListener('click', async () => {
-      const newName = this.getTimestampName();
-      await this.openNote(newName);
-      this.markdownInput.focus();
+    // New Note (Configured folder & naming rule, opens in new tab)
+    document.getElementById('new-note-btn').addEventListener('click', () => {
+      this.createNewNote({ newTab: true });
     });
 
     // Graph Button & Search Filter
@@ -5785,7 +5875,7 @@ class ZenApp {
       this.hideGraph('primary');
     });
     this.graphSearchInput?.addEventListener('input', e => {
-      this.graph?.setSearchQuery(e.target.value);
+      this.handleGraphSearchInput('primary', e.target.value);
     });
 
     // Mode Toggle
@@ -5829,6 +5919,10 @@ class ZenApp {
         const openInNewTab = e.ctrlKey || e.metaKey;
         const selected = this.searchResultsEl.querySelector('.search-item.selected');
         if (selected) {
+          if (selected.dataset.tagInsert) {
+            this.insertTagIntoSearch(selected.dataset.tagInsert);
+            return;
+          }
           if (selected.dataset.cmdId) {
             const cmd = this.getCommandPaletteCommands().find(c => c.id === selected.dataset.cmdId);
             this.closeSearchModal();
@@ -5936,10 +6030,8 @@ class ZenApp {
     this.newTabBtn?.addEventListener('click', () => this.openBlankTab({ reuse: false, pane: 'primary' }));
     this.splitNewTabBtn?.addEventListener('click', () => this.openBlankTab({ reuse: false, pane: 'secondary' }));
 
-    document.getElementById('blank-new-note-btn')?.addEventListener('click', async () => {
-      const newName = this.getTimestampName();
-      await this.openNote(newName, { pane: 'primary' });
-      this.markdownInput.focus();
+    document.getElementById('blank-new-note-btn')?.addEventListener('click', () => {
+      this.createNewNote({ newTab: true, pane: 'primary' });
     });
     document.getElementById('blank-daily-btn')?.addEventListener('click', () => {
       this.setFocusedPane('primary');
@@ -5957,10 +6049,8 @@ class ZenApp {
       this.openSearchModal();
     });
 
-    document.getElementById('split-blank-new-note-btn')?.addEventListener('click', async () => {
-      const newName = this.getTimestampName();
-      await this.openNote(newName, { pane: 'secondary' });
-      this.splitEditor?.focus();
+    document.getElementById('split-blank-new-note-btn')?.addEventListener('click', () => {
+      this.createNewNote({ newTab: true, pane: 'secondary' });
     });
     document.getElementById('split-blank-daily-btn')?.addEventListener('click', () => {
       this.setFocusedPane('secondary');
@@ -6017,7 +6107,7 @@ class ZenApp {
       this.hideGraph('secondary');
     });
     this.splitGraphSearchInput?.addEventListener('input', e => {
-      this.splitGraph?.setSearchQuery(e.target.value);
+      this.handleGraphSearchInput('secondary', e.target.value);
     });
     this.splitGraphLocalToggle?.addEventListener('change', e => {
       const centerKey =
@@ -6120,9 +6210,25 @@ class ZenApp {
     window.addEventListener('keydown', async e => {
       if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'n') {
         e.preventDefault();
-        const newName = this.getTimestampName();
-        await this.openNote(newName);
-        this.markdownInput.focus();
+        await this.createNewNote({ newTab: true });
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        this.toggleZenMode();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === '/') {
+        e.preventDefault();
+        this.toggleShortcutsModal();
+        return;
+      }
+
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.key === ',') {
+        e.preventDefault();
+        this.openSettingsModal();
         return;
       }
 
@@ -6206,10 +6312,782 @@ class ZenApp {
         if (this.templateModal && !this.templateModal.classList.contains('hidden')) {
           this.closeTemplatePicker();
         }
+        this.closeSettingsModal();
+        this.closeShortcutsModal();
+        this.closeVaultSwitcherMenu();
         if (this.findState.primary.open) this.closeFindBar('primary');
         if (this.findState.secondary.open) this.closeFindBar('secondary');
         this.hideContextMenu();
       }
+    });
+
+    this.initV11Events();
+  }
+
+  // =========================================================================
+  // Zen Notes v1.1.0: Settings, Custom Templates, Multi-Vault, Graph & QoL
+  // =========================================================================
+
+  getDefaultSettings() {
+    return {
+      defaultFolder: '',
+      dailyFolder: 'Daily',
+      templatesFolder: 'templates',
+      namingRule: 'timestamp',
+      customNamingPattern: '{{xx}} - {{title}}',
+      dailyNamingPattern: 'Daily {{date}}',
+      graphTagColors: {},
+      editorFontSize: 15,
+      editorLineHeight: 1.65,
+      editorMaxWidth: 780,
+      editorTabSize: 2,
+      defaultNoteMode: 'edit',
+      spellcheck: false,
+      showAssetsFolder: false,
+      customTemplates: [],
+      vaults: [],
+      activeBrowserVaultId: 'default'
+    };
+  }
+
+  loadSettings() {
+    const defaults = this.getDefaultSettings();
+    try {
+      const raw = localStorage.getItem('zen_notes_settings');
+      if (!raw) return defaults;
+      const parsed = JSON.parse(raw);
+      return { ...defaults, ...(parsed && typeof parsed === 'object' ? parsed : {}) };
+    } catch {
+      return defaults;
+    }
+  }
+
+  saveSettings() {
+    try {
+      localStorage.setItem('zen_notes_settings', JSON.stringify(this.settings));
+    } catch (err) {
+      console.warn('Could not persist settings:', err);
+    }
+  }
+
+  applyEditorPreferences() {
+    const root = document.documentElement;
+    const fs = Math.min(24, Math.max(12, Number(this.settings.editorFontSize) || 15));
+    const lh = Math.min(2.2, Math.max(1.2, Number(this.settings.editorLineHeight) || 1.65));
+    const mw = Math.min(1400, Math.max(520, Number(this.settings.editorMaxWidth) || 780));
+    const ts = Number(this.settings.editorTabSize) === 4 ? 4 : 2;
+    root.style.setProperty('--editor-font-size', `${fs}px`);
+    root.style.setProperty('--editor-line-height', String(lh));
+    root.style.setProperty('--editor-max-width', `${mw}px`);
+    root.style.setProperty('--editor-tab-size', String(ts));
+
+    const spell = Boolean(this.settings.spellcheck);
+    if (this.editorContainer) this.editorContainer.setAttribute('spellcheck', spell ? 'true' : 'false');
+    const splitEdEl = document.getElementById('split-markdown-editor');
+    if (splitEdEl) splitEdEl.setAttribute('spellcheck', spell ? 'true' : 'false');
+
+    const nextShowAssets = Boolean(this.settings.showAssetsFolder);
+    if (this.showAssetsFolder !== nextShowAssets) {
+      this.showAssetsFolder = nextShowAssets;
+      this.renderFileList?.();
+    }
+  }
+
+  getNextTwoDigitPrefix(folderPath = '') {
+    const normFolder = (folderPath || '').trim();
+    let maxNum = 0;
+    for (const note of Object.values(this.notes)) {
+      if ((note.folder || '') !== normFolder) continue;
+      const m = (note.title || '').match(/^(\d{2})\s*-\s*/);
+      if (m) {
+        const num = parseInt(m[1], 10);
+        if (num > maxNum) maxNum = num;
+      }
+    }
+    return String(maxNum + 1).padStart(2, '0');
+  }
+
+  generateNewNoteSpec({ folderOverride = null, titleOverride = null } = {}) {
+    const folder = folderOverride !== null
+      ? folderOverride
+      : (this.settings?.defaultFolder || '').trim();
+    if (titleOverride) {
+      return { title: this.sanitizeTitle(titleOverride), folder };
+    }
+
+    const d = new Date();
+    const dateStr = this.getTodayDateString();
+    const timeStr = `${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}`;
+    const rule = this.settings?.namingRule || 'timestamp';
+
+    let title = '';
+    if (rule === 'xx-prefix') {
+      const xx = this.getNextTwoDigitPrefix(folder);
+      title = `${xx} - Note`;
+    } else if (rule === 'date-title') {
+      title = `${dateStr} - Note`;
+    } else if (rule === 'untitled') {
+      let idx = 1;
+      let candidate = 'Untitled';
+      while (this.notes[this.makeRelPath(candidate, folder)]) {
+        idx++;
+        candidate = `Untitled ${idx}`;
+      }
+      title = candidate;
+    } else if (rule === 'custom') {
+      const xx = this.getNextTwoDigitPrefix(folder);
+      const pattern = (this.settings?.customNamingPattern || '{{xx}} - {{title}}').trim();
+      title = pattern
+        .replace(/\{\{\s*xx\s*\}\}/gi, xx)
+        .replace(/\{\{\s*date\s*\}\}/gi, dateStr)
+        .replace(/\{\{\s*time\s*\}\}/gi, timeStr)
+        .replace(/\{\{\s*title\s*\}\}/gi, 'Note');
+    } else {
+      title = `Note ${dateStr} ${timeStr}`;
+    }
+
+    title = this.sanitizeTitle(title) || `Note ${dateStr} ${timeStr}`;
+    if (this.notes[this.makeRelPath(title, folder)]) {
+      let suffix = 2;
+      while (this.notes[this.makeRelPath(`${title} (${suffix})`, folder)]) {
+        suffix++;
+      }
+      title = `${title} (${suffix})`;
+    }
+    return { title, folder };
+  }
+
+  async createNewNote({ newTab = true, folderOverride = null, pane = null } = {}) {
+    const { title, folder } = this.generateNewNoteSpec({ folderOverride });
+    const targetPane = pane || this.focusedPane || 'primary';
+    await this.openNote(title, { newTab, folder, pane: targetPane });
+    if (targetPane === 'secondary' && this.splitEditor) {
+      this.splitEditor.focus();
+    } else {
+      this.markdownInput?.focus();
+    }
+  }
+
+  getAllTagsWithCounts() {
+    const counts = new Map();
+    for (const note of Object.values(this.notes)) {
+      const seenInNote = new Set();
+      for (const raw of note.tags || []) {
+        const tag = raw.startsWith('#') ? raw : `#${raw}`;
+        const lower = tag.toLowerCase();
+        if (seenInNote.has(lower)) continue;
+        seenInNote.add(lower);
+        if (!counts.has(lower)) {
+          counts.set(lower, { tag, count: 0 });
+        }
+        counts.get(lower).count++;
+      }
+    }
+    return Array.from(counts.values()).sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+  }
+
+  insertTagIntoSearch(tag) {
+    if (!this.searchInput) return;
+    const val = this.searchInput.value;
+    const tokens = val.trimStart().split(/\s+/);
+    if (tokens.length > 0 && tokens[tokens.length - 1].startsWith('#') && !val.endsWith(' ')) {
+      tokens[tokens.length - 1] = tag;
+    } else {
+      tokens.push(tag);
+    }
+    const nextVal = tokens.filter(Boolean).join(' ') + ' ';
+    this.searchInput.value = nextVal;
+    this.searchInput.focus();
+    this.runSearch(nextVal);
+  }
+
+  handleGraphSearchInput(pane, value) {
+    const graphObj = pane === 'secondary' ? this.splitGraph : this.graph;
+    const dropdown = document.getElementById(
+      pane === 'secondary' ? 'split-graph-tag-dropdown' : 'graph-tag-dropdown'
+    );
+    const inputEl = pane === 'secondary' ? this.splitGraphSearchInput : this.graphSearchInput;
+
+    graphObj?.setSearchQuery(value);
+
+    if (!dropdown) return;
+    const trimmed = (value || '').trim();
+    if (!trimmed.startsWith('#')) {
+      dropdown.classList.add('hidden');
+      dropdown.innerHTML = '';
+      return;
+    }
+
+    const needle = trimmed.slice(1).toLowerCase();
+    const tags = this.getAllTagsWithCounts().filter(item =>
+      !needle || item.tag.slice(1).toLowerCase().includes(needle)
+    );
+
+    if (tags.length === 0) {
+      dropdown.classList.add('hidden');
+      dropdown.innerHTML = '';
+      return;
+    }
+
+    dropdown.innerHTML = '';
+    for (const item of tags.slice(0, 12)) {
+      const row = document.createElement('div');
+      row.className = 'graph-tag-option';
+      row.innerHTML = `<span>${this.escapeHtml(item.tag)}</span><span class="search-tag-count">${item.count}</span>`;
+      row.addEventListener('mousedown', e => {
+        e.preventDefault();
+        if (inputEl) {
+          inputEl.value = item.tag;
+          inputEl.focus();
+        }
+        graphObj?.setSearchQuery(item.tag);
+        dropdown.classList.add('hidden');
+      });
+      dropdown.appendChild(row);
+    }
+    dropdown.classList.remove('hidden');
+  }
+
+  renderGraphLegend(pane = 'primary') {
+    const graphObj = pane === 'secondary' ? this.splitGraph : this.graph;
+    const bodyEl = document.getElementById(
+      pane === 'secondary' ? 'split-graph-legend-body' : 'graph-legend-body'
+    );
+    if (!graphObj || !bodyEl) return;
+    const entries = graphObj.getLegendEntries();
+    bodyEl.innerHTML = '';
+    for (const item of entries) {
+      const row = document.createElement('div');
+      row.className = 'graph-legend-item';
+      row.innerHTML = `<span class="graph-legend-dot" style="background:${this.escapeAttr(item.color)}"></span><span>${this.escapeHtml(item.label)}</span>`;
+      bodyEl.appendChild(row);
+    }
+  }
+
+  toggleGraphAnimation(pane = 'primary') {
+    const graphObj = pane === 'secondary' ? this.splitGraph : this.graph;
+    const btn = document.getElementById(
+      pane === 'secondary' ? 'split-graph-animate-btn' : 'graph-animate-btn'
+    );
+    const statusEl = document.getElementById(
+      pane === 'secondary' ? 'split-graph-animate-status' : 'graph-animate-status'
+    );
+    if (!graphObj || !btn) return;
+
+    if (graphObj._timelineTimer) {
+      graphObj.stopTimelineAnimation(true);
+      btn.textContent = '▶ Animate';
+      btn.classList.remove('playing');
+      statusEl?.classList.add('hidden');
+      return;
+    }
+
+    btn.textContent = '⏹ Stop';
+    btn.classList.add('playing');
+    statusEl?.classList.remove('hidden');
+
+    graphObj.startTimelineAnimation({
+      onProgress: (idx, total, dateLabel) => {
+        if (statusEl) {
+          statusEl.textContent = dateLabel ? `${idx}/${total} • ${dateLabel}` : `${idx}/${total}`;
+        }
+      },
+      onComplete: () => {
+        btn.textContent = '▶ Animate';
+        btn.classList.remove('playing');
+        setTimeout(() => {
+          statusEl?.classList.add('hidden');
+        }, 1200);
+      }
+    });
+  }
+
+  toggleZenMode(force = null) {
+    this.zenMode = force !== null ? Boolean(force) : !this.zenMode;
+    document.body.classList.toggle('zen-mode', this.zenMode);
+    const exitBtn = document.getElementById('exit-zen-btn');
+    exitBtn?.classList.toggle('hidden', !this.zenMode);
+    if (this.graph && !this.graphViewPanel?.classList.contains('hidden')) {
+      setTimeout(() => this.graph.resize(), 40);
+    }
+    if (this.splitGraph && !this.splitGraphViewPanel?.classList.contains('hidden')) {
+      setTimeout(() => this.splitGraph.resize(), 40);
+    }
+  }
+
+  openShortcutsModal() {
+    document.getElementById('shortcuts-modal-backdrop')?.classList.remove('hidden');
+  }
+
+  closeShortcutsModal() {
+    document.getElementById('shortcuts-modal-backdrop')?.classList.add('hidden');
+  }
+
+  toggleShortcutsModal() {
+    const el = document.getElementById('shortcuts-modal-backdrop');
+    if (el?.classList.contains('hidden')) this.openShortcutsModal();
+    else this.closeShortcutsModal();
+  }
+
+  getActiveBrowserVault() {
+    const id = this.settings?.activeBrowserVaultId || 'default';
+    const found = (this.settings?.vaults || []).find(v => v.type === 'browser' && v.id === id);
+    return found || { name: 'Zen Vault (Browser)', id, type: 'browser', path: id };
+  }
+
+  getBrowserVaultStorageKey() {
+    const id = this.settings?.activeBrowserVaultId || 'default';
+    return id === 'default' ? 'zen_notes_browser_vault' : `zen_notes_browser_vault_${id}`;
+  }
+
+  registerVault(vaultObj) {
+    if (!vaultObj || !vaultObj.id) return;
+    if (!Array.isArray(this.settings.vaults)) this.settings.vaults = [];
+    const existing = this.settings.vaults.find(v => v.id === vaultObj.id && v.type === vaultObj.type);
+    if (existing) {
+      existing.name = vaultObj.name;
+      existing.path = vaultObj.path;
+    } else {
+      this.settings.vaults.push(vaultObj);
+    }
+    this.saveSettings();
+  }
+
+  async switchToVault(vaultObj) {
+    if (!vaultObj) return;
+    this.closeVaultSwitcherMenu();
+    if (vaultObj.type === 'tauri' && this.isTauri) {
+      await this.flushAllSaves();
+      await this.loadVaultFromDisk(vaultObj.path);
+    } else if (vaultObj.type === 'browser') {
+      this.settings.activeBrowserVaultId = vaultObj.id;
+      this.saveSettings();
+      this.initBrowserFallback();
+    }
+    this.renderSettingsVaultsList();
+  }
+
+  async addOrCreateVault() {
+    if (this.isTauri) {
+      await this.chooseVaultFolder();
+      this.renderSettingsVaultsList();
+      return;
+    }
+    const name = await this.promptInputModal('New Browser Vault', 'Vault name...', 'Work Vault');
+    if (!name || !name.trim()) return;
+    const id = `vault_${Date.now()}`;
+    const v = { name: name.trim(), path: id, type: 'browser', id };
+    this.registerVault(v);
+    await this.switchToVault(v);
+  }
+
+  renderVaultSwitcherMenu() {
+    const menu = document.getElementById('vault-switcher-menu');
+    if (!menu) return;
+    menu.innerHTML = '';
+    const vaults = Array.isArray(this.settings?.vaults) ? this.settings.vaults : [];
+    const activeId = this.isTauri ? this.vaultDir : (this.settings?.activeBrowserVaultId || 'default');
+
+    for (const v of vaults) {
+      const btn = document.createElement('button');
+      btn.className = `vault-switcher-item ${v.id === activeId ? 'active' : ''}`;
+      btn.innerHTML = `
+        <div>
+          <div>${this.escapeHtml(v.name)}</div>
+          <span class="vault-switcher-sub">${this.escapeHtml(v.type === 'tauri' ? v.path : 'Browser Vault')}</span>
+        </div>
+        ${v.id === activeId ? '<span>✓</span>' : ''}
+      `;
+      btn.addEventListener('click', () => this.switchToVault(v));
+      menu.appendChild(btn);
+    }
+
+    const div = document.createElement('div');
+    div.className = 'vault-switcher-divider';
+    menu.appendChild(div);
+
+    const addBtn = document.createElement('button');
+    addBtn.className = 'vault-switcher-item';
+    addBtn.textContent = this.isTauri ? '+ Open Vault Folder...' : '+ New Browser Vault...';
+    addBtn.addEventListener('click', () => {
+      this.closeVaultSwitcherMenu();
+      this.addOrCreateVault();
+    });
+    menu.appendChild(addBtn);
+  }
+
+  closeVaultSwitcherMenu() {
+    document.getElementById('vault-switcher-menu')?.classList.add('hidden');
+  }
+
+  openSettingsModal(section = 'folders') {
+    const backdrop = document.getElementById('settings-modal-backdrop');
+    if (!backdrop) return;
+    this.populateSettingsUI();
+    this.switchSettingsSection(section);
+    backdrop.classList.remove('hidden');
+  }
+
+  closeSettingsModal() {
+    document.getElementById('settings-modal-backdrop')?.classList.add('hidden');
+  }
+
+  switchSettingsSection(section) {
+    document.querySelectorAll('#settings-nav .settings-nav-btn').forEach(btn => {
+      btn.classList.toggle('active', btn.dataset.section === section);
+    });
+    document.querySelectorAll('#settings-content .settings-section').forEach(sec => {
+      sec.classList.toggle('hidden', sec.dataset.section !== section);
+    });
+    if (section === 'templates') this.renderSettingsTemplatesList();
+    if (section === 'graph') this.renderSettingsTagColorsList();
+    if (section === 'vaults') this.renderSettingsVaultsList();
+  }
+
+  populateSettingsUI() {
+    const s = this.settings;
+    const setVal = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.value = val;
+    };
+    const setCheck = (id, val) => {
+      const el = document.getElementById(id);
+      if (el) el.checked = Boolean(val);
+    };
+
+    setVal('setting-default-folder', s.defaultFolder || '');
+    setVal('setting-daily-folder', s.dailyFolder || 'Daily');
+    setVal('setting-templates-folder', s.templatesFolder || 'templates');
+    setVal('setting-naming-rule', s.namingRule || 'timestamp');
+    setVal('setting-custom-pattern', s.customNamingPattern || '{{xx}} - {{title}}');
+    setVal('setting-daily-pattern', s.dailyNamingPattern || 'Daily {{date}}');
+    setVal('setting-font-size', s.editorFontSize || 15);
+    setVal('setting-line-height', s.editorLineHeight || 1.65);
+    setVal('setting-max-width', s.editorMaxWidth || 780);
+    setVal('setting-tab-size', String(s.editorTabSize || 2));
+    setVal('setting-default-mode', s.defaultNoteMode || 'edit');
+    setCheck('setting-spellcheck', s.spellcheck);
+    setCheck('setting-show-assets', s.showAssetsFolder);
+
+    const customWrap = document.getElementById('setting-custom-pattern-wrap');
+    if (customWrap) {
+      customWrap.classList.toggle('hidden', (s.namingRule || 'timestamp') !== 'custom');
+    }
+  }
+
+  renderSettingsTemplatesList() {
+    const listEl = document.getElementById('settings-templates-list');
+    if (!listEl) return;
+    listEl.innerHTML = '';
+
+    const custom = Array.isArray(this.settings.customTemplates) ? this.settings.customTemplates : [];
+    for (const tpl of custom) {
+      const row = document.createElement('div');
+      row.className = 'settings-list-item';
+      row.innerHTML = `
+        <div class="settings-list-meta">
+          <span class="settings-list-title">${this.escapeHtml(tpl.title)}</span>
+          <span class="settings-list-sub">Custom Template • ${this.escapeHtml((tpl.content || '').slice(0, 60))}</span>
+        </div>
+        <div class="settings-list-actions">
+          <button class="pill-btn small" data-edit="${this.escapeAttr(tpl.id)}">Edit</button>
+          <button class="pill-btn small" data-del="${this.escapeAttr(tpl.id)}">Delete</button>
+        </div>
+      `;
+      row.querySelector('[data-edit]')?.addEventListener('click', () => {
+        this.openSettingsTemplateEditor(tpl);
+      });
+      row.querySelector('[data-del]')?.addEventListener('click', () => {
+        this.settings.customTemplates = this.settings.customTemplates.filter(t => t.id !== tpl.id);
+        this.saveSettings();
+        this.renderSettingsTemplatesList();
+      });
+      listEl.appendChild(row);
+    }
+
+    const tplFolder = (this.settings.templatesFolder || 'templates').trim().toLowerCase();
+    for (const note of Object.values(this.notes)) {
+      const f = (note.folder || '').toLowerCase();
+      if (tplFolder && (f === tplFolder || f.startsWith(`${tplFolder}/`))) {
+        const row = document.createElement('div');
+        row.className = 'settings-list-item';
+        row.innerHTML = `
+          <div class="settings-list-meta">
+            <span class="settings-list-title">${this.escapeHtml(note.title)}</span>
+            <span class="settings-list-sub">Vault Folder (${this.escapeHtml(note.folder)})</span>
+          </div>
+          <div class="settings-list-actions">
+            <button class="pill-btn small">Open Note</button>
+          </div>
+        `;
+        row.querySelector('button')?.addEventListener('click', () => {
+          this.closeSettingsModal();
+          this.openNote(note.relPath, { newTab: true });
+        });
+        listEl.appendChild(row);
+      }
+    }
+
+    if (listEl.children.length === 0) {
+      listEl.innerHTML = '<div class="settings-hint">No custom templates yet. Click "+ New Template" to create one.</div>';
+    }
+  }
+
+  openSettingsTemplateEditor(tpl = null) {
+    const box = document.getElementById('settings-template-editor');
+    const nameEl = document.getElementById('settings-tpl-name');
+    const contentEl = document.getElementById('settings-tpl-content');
+    if (!box || !nameEl || !contentEl) return;
+    this._editingTemplateId = tpl ? tpl.id : null;
+    nameEl.value = tpl ? tpl.title : '';
+    contentEl.value = tpl ? tpl.content : '# {{title}}\nDate: {{date}}\n\n';
+    box.classList.remove('hidden');
+    nameEl.focus();
+  }
+
+  saveSettingsTemplate() {
+    const box = document.getElementById('settings-template-editor');
+    const nameEl = document.getElementById('settings-tpl-name');
+    const contentEl = document.getElementById('settings-tpl-content');
+    const title = (nameEl?.value || '').trim();
+    if (!title) return;
+    const content = contentEl?.value || '';
+
+    if (!Array.isArray(this.settings.customTemplates)) this.settings.customTemplates = [];
+    if (this._editingTemplateId) {
+      const existing = this.settings.customTemplates.find(t => t.id === this._editingTemplateId);
+      if (existing) {
+        existing.title = title;
+        existing.content = content;
+      }
+    } else {
+      this.settings.customTemplates.push({
+        id: `tpl_${Date.now()}`,
+        title,
+        content
+      });
+    }
+    this._editingTemplateId = null;
+    this.saveSettings();
+    box?.classList.add('hidden');
+    this.renderSettingsTemplatesList();
+  }
+
+  renderSettingsTagColorsList() {
+    const listEl = document.getElementById('settings-tag-colors-list');
+    if (!listEl) return;
+    listEl.innerHTML = '';
+
+    const customColors = this.settings.graphTagColors || {};
+    const tagNames = new Set(Object.keys(customColors));
+    for (const item of this.getAllTagsWithCounts()) {
+      tagNames.add(item.tag.slice(1).toLowerCase());
+    }
+
+    if (tagNames.size === 0) {
+      listEl.innerHTML = '<div class="settings-hint">No tags found in vault yet. Add a custom tag color above.</div>';
+      return;
+    }
+
+    for (const tagName of Array.from(tagNames).sort()) {
+      const currentColor = customColors[tagName] || (this.graph ? this.graph.getNodeColor('', { tags: [tagName] }) : '#c084fc');
+      const isCustom = Boolean(customColors[tagName]);
+      const row = document.createElement('div');
+      row.className = 'settings-list-item';
+      row.innerHTML = `
+        <div class="settings-list-meta">
+          <span class="settings-list-title">#${this.escapeHtml(tagName)}</span>
+          <span class="settings-list-sub">${isCustom ? 'Custom color' : 'Default color'}</span>
+        </div>
+        <div class="settings-list-actions">
+          <input type="color" class="settings-color-input" value="${this.escapeAttr(currentColor)}">
+          ${isCustom ? '<button class="pill-btn small">Reset</button>' : ''}
+        </div>
+      `;
+      const colorInput = row.querySelector('input[type="color"]');
+      colorInput?.addEventListener('input', e => {
+        if (!this.settings.graphTagColors) this.settings.graphTagColors = {};
+        this.settings.graphTagColors[tagName] = e.target.value;
+        this.saveSettings();
+        this.syncGraphTagColors();
+      });
+      colorInput?.addEventListener('change', () => this.renderSettingsTagColorsList());
+      row.querySelector('button')?.addEventListener('click', () => {
+        delete this.settings.graphTagColors[tagName];
+        this.saveSettings();
+        this.syncGraphTagColors();
+        this.renderSettingsTagColorsList();
+      });
+      listEl.appendChild(row);
+    }
+  }
+
+  syncGraphTagColors() {
+    const colors = this.settings?.graphTagColors || {};
+    this.graph?.setCustomTagColors(colors);
+    this.splitGraph?.setCustomTagColors(colors);
+    this.renderGraphLegend('primary');
+    this.renderGraphLegend('secondary');
+  }
+
+  renderSettingsVaultsList() {
+    const listEl = document.getElementById('settings-vaults-list');
+    if (!listEl) return;
+    listEl.innerHTML = '';
+
+    const vaults = Array.isArray(this.settings.vaults) ? this.settings.vaults : [];
+    const activeId = this.isTauri ? this.vaultDir : (this.settings.activeBrowserVaultId || 'default');
+
+    for (const v of vaults) {
+      const isActive = v.id === activeId;
+      const row = document.createElement('div');
+      row.className = 'settings-list-item';
+      row.innerHTML = `
+        <div class="settings-list-meta">
+          <span class="settings-list-title">${this.escapeHtml(v.name)} ${isActive ? '(Active)' : ''}</span>
+          <span class="settings-list-sub">${this.escapeHtml(v.type === 'tauri' ? v.path : 'Browser Vault')}</span>
+        </div>
+        <div class="settings-list-actions">
+          ${isActive ? '' : '<button class="pill-btn small primary" data-switch>Switch</button>'}
+          ${vaults.length > 1 && !isActive ? '<button class="pill-btn small" data-remove>Remove</button>' : ''}
+        </div>
+      `;
+      row.querySelector('[data-switch]')?.addEventListener('click', () => this.switchToVault(v));
+      row.querySelector('[data-remove]')?.addEventListener('click', () => {
+        this.settings.vaults = this.settings.vaults.filter(item => !(item.id === v.id && item.type === v.type));
+        this.saveSettings();
+        this.renderSettingsVaultsList();
+      });
+      listEl.appendChild(row);
+    }
+  }
+
+  initV11Events() {
+    document.getElementById('zen-mode-btn')?.addEventListener('click', () => this.toggleZenMode());
+    document.getElementById('exit-zen-btn')?.addEventListener('click', () => this.toggleZenMode(false));
+    document.getElementById('shortcuts-btn')?.addEventListener('click', () => this.openShortcutsModal());
+    document.getElementById('shortcuts-close-btn')?.addEventListener('click', () => this.closeShortcutsModal());
+    document.getElementById('shortcuts-modal-backdrop')?.addEventListener('click', e => {
+      if (e.target.id === 'shortcuts-modal-backdrop') this.closeShortcutsModal();
+    });
+
+    document.getElementById('settings-btn')?.addEventListener('click', () => this.openSettingsModal());
+    document.getElementById('settings-close-btn')?.addEventListener('click', () => this.closeSettingsModal());
+    document.getElementById('settings-modal-backdrop')?.addEventListener('click', e => {
+      if (e.target.id === 'settings-modal-backdrop') this.closeSettingsModal();
+    });
+
+    document.querySelectorAll('#settings-nav .settings-nav-btn').forEach(btn => {
+      btn.addEventListener('click', () => this.switchSettingsSection(btn.dataset.section));
+    });
+
+    const vaultBtn = document.getElementById('vault-switcher-btn');
+    const vaultMenu = document.getElementById('vault-switcher-menu');
+    vaultBtn?.addEventListener('click', e => {
+      e.stopPropagation();
+      if (vaultMenu?.classList.contains('hidden')) {
+        this.renderVaultSwitcherMenu();
+        vaultMenu.classList.remove('hidden');
+      } else {
+        this.closeVaultSwitcherMenu();
+      }
+    });
+    document.addEventListener('click', e => {
+      if (vaultMenu && !vaultMenu.classList.contains('hidden') && !vaultMenu.contains(e.target) && !vaultBtn?.contains(e.target)) {
+        this.closeVaultSwitcherMenu();
+      }
+      const gDrop = document.getElementById('graph-tag-dropdown');
+      if (gDrop && !gDrop.classList.contains('hidden') && e.target !== this.graphSearchInput && !gDrop.contains(e.target)) {
+        gDrop.classList.add('hidden');
+      }
+      const sgDrop = document.getElementById('split-graph-tag-dropdown');
+      if (sgDrop && !sgDrop.classList.contains('hidden') && e.target !== this.splitGraphSearchInput && !sgDrop.contains(e.target)) {
+        sgDrop.classList.add('hidden');
+      }
+    });
+
+    const bindInput = (id, key, transform = v => v) => {
+      document.getElementById(id)?.addEventListener('change', e => {
+        this.settings[key] = transform(e.target.type === 'checkbox' ? e.target.checked : e.target.value);
+        this.saveSettings();
+        this.applyEditorPreferences();
+        if (id === 'setting-naming-rule') {
+          document.getElementById('setting-custom-pattern-wrap')?.classList.toggle('hidden', e.target.value !== 'custom');
+        }
+      });
+    };
+    bindInput('setting-default-folder', 'defaultFolder', v => v.trim());
+    bindInput('setting-daily-folder', 'dailyFolder', v => v.trim() || 'Daily');
+    bindInput('setting-templates-folder', 'templatesFolder', v => v.trim() || 'templates');
+    bindInput('setting-naming-rule', 'namingRule');
+    bindInput('setting-custom-pattern', 'customNamingPattern', v => v.trim() || '{{xx}} - {{title}}');
+    bindInput('setting-daily-pattern', 'dailyNamingPattern', v => v.trim() || 'Daily {{date}}');
+    bindInput('setting-font-size', 'editorFontSize', v => Number(v) || 15);
+    bindInput('setting-line-height', 'editorLineHeight', v => Number(v) || 1.65);
+    bindInput('setting-max-width', 'editorMaxWidth', v => Number(v) || 780);
+    bindInput('setting-tab-size', 'editorTabSize', v => Number(v) || 2);
+    bindInput('setting-default-mode', 'defaultNoteMode');
+    bindInput('setting-spellcheck', 'spellcheck');
+    bindInput('setting-show-assets', 'showAssetsFolder');
+
+    document.getElementById('settings-new-template-btn')?.addEventListener('click', () => {
+      this.openSettingsTemplateEditor(null);
+    });
+    document.getElementById('settings-tpl-cancel-btn')?.addEventListener('click', () => {
+      document.getElementById('settings-template-editor')?.classList.add('hidden');
+      this._editingTemplateId = null;
+    });
+    document.getElementById('settings-tpl-save-btn')?.addEventListener('click', () => {
+      this.saveSettingsTemplate();
+    });
+
+    document.getElementById('settings-add-tag-color-btn')?.addEventListener('click', () => {
+      const nameEl = document.getElementById('settings-new-tag-name');
+      const colorEl = document.getElementById('settings-new-tag-color');
+      const raw = (nameEl?.value || '').trim().replace(/^#/, '').toLowerCase();
+      if (!raw) return;
+      if (!this.settings.graphTagColors) this.settings.graphTagColors = {};
+      this.settings.graphTagColors[raw] = colorEl?.value || '#38bdf8';
+      this.saveSettings();
+      this.syncGraphTagColors();
+      if (nameEl) nameEl.value = '';
+      this.renderSettingsTagColorsList();
+    });
+    document.getElementById('settings-reset-tag-colors-btn')?.addEventListener('click', () => {
+      this.settings.graphTagColors = {};
+      this.saveSettings();
+      this.syncGraphTagColors();
+      this.renderSettingsTagColorsList();
+    });
+
+    document.getElementById('settings-add-vault-btn')?.addEventListener('click', () => {
+      this.addOrCreateVault();
+    });
+
+    document.getElementById('graph-legend-toggle')?.addEventListener('click', () => {
+      const body = document.getElementById('graph-legend-body');
+      const btn = document.getElementById('graph-legend-toggle');
+      const chev = btn?.querySelector('.graph-legend-chevron');
+      const hidden = body?.classList.toggle('hidden');
+      btn?.setAttribute('aria-expanded', hidden ? 'false' : 'true');
+      if (chev) chev.textContent = hidden ? '▸' : '▾';
+      if (!hidden) this.renderGraphLegend('primary');
+    });
+    document.getElementById('split-graph-legend-toggle')?.addEventListener('click', () => {
+      const body = document.getElementById('split-graph-legend-body');
+      const btn = document.getElementById('split-graph-legend-toggle');
+      const chev = btn?.querySelector('.graph-legend-chevron');
+      const hidden = body?.classList.toggle('hidden');
+      btn?.setAttribute('aria-expanded', hidden ? 'false' : 'true');
+      if (chev) chev.textContent = hidden ? '▸' : '▾';
+      if (!hidden) this.renderGraphLegend('secondary');
+    });
+
+    document.getElementById('graph-animate-btn')?.addEventListener('click', () => {
+      this.toggleGraphAnimation('primary');
+    });
+    document.getElementById('split-graph-animate-btn')?.addEventListener('click', () => {
+      this.toggleGraphAnimation('secondary');
     });
   }
 }

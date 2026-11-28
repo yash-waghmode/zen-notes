@@ -35,6 +35,10 @@ class KnowledgeGraph {
     this.textFadeThreshold = 0.55;
     this.alpha = 0;
     this._rafId = null;
+    this.customTagColors = {};
+    this._searchReheatTimer = null;
+    this.timelineVisibleIds = null;
+    this._timelineTimer = null;
 
     this.onSelectNode = null;
 
@@ -67,9 +71,46 @@ class KnowledgeGraph {
     this.render();
   }
 
+  setCustomTagColors(map) {
+    this.customTagColors = map && typeof map === 'object' ? { ...map } : {};
+    for (const node of this.nodes) {
+      node.color = this.getNodeColor(node.title, node.note);
+      node.glowColor = this.hexToRgba(node.color, 0.2);
+    }
+    this.render();
+  }
+
   setSearchQuery(query) {
     this.searchQuery = (query || '').trim().toLowerCase();
+    if (this._searchReheatTimer) {
+      clearTimeout(this._searchReheatTimer);
+      this._searchReheatTimer = null;
+    }
+    this._animateFilterTransition();
+    this._searchReheatTimer = setTimeout(() => {
+      this._searchReheatTimer = null;
+      this.reheat(0.55);
+    }, 320);
+  }
+
+  _animateFilterTransition() {
+    if (this._rafId) return;
+    let needsMore = false;
+    for (const node of this.nodes) {
+      const targetAlpha = this._nodeMatchesSearch(node) ? 1 : 0;
+      const cur = typeof node.visAlpha === 'number' ? node.visAlpha : 1;
+      const next = cur + (targetAlpha - cur) * 0.28;
+      if (Math.abs(targetAlpha - next) > 0.02) {
+        node.visAlpha = next;
+        needsMore = true;
+      } else {
+        node.visAlpha = targetAlpha;
+      }
+    }
     this.render();
+    if (needsMore) {
+      requestAnimationFrame(() => this._animateFilterTransition());
+    }
   }
 
   getNodeColor(title, note) {
@@ -125,6 +166,12 @@ class KnowledgeGraph {
         };
 
     for (const tag of tags) {
+      if (this.customTagColors && this.customTagColors[tag]) {
+        return this.customTagColors[tag];
+      }
+    }
+
+    for (const tag of tags) {
       if (tagColorMap[tag]) {
         return tagColorMap[tag];
       }
@@ -144,6 +191,27 @@ class KnowledgeGraph {
 
     // Untagged notes in purple
     return isLight ? '#7c3aed' : '#c084fc';
+  }
+
+  getLegendEntries() {
+    const isLight = document.documentElement.getAttribute('data-theme') === 'light';
+    const entries = [
+      { label: 'Daily Notes (#daily)', color: isLight ? '#b45309' : '#fbbf24' },
+      { label: 'Code / Dev / Architecture', color: isLight ? '#0369a1' : '#38bdf8' },
+      { label: 'Hardware / Linux', color: isLight ? '#15803d' : '#34d399' },
+      { label: 'Tasks / Projects', color: isLight ? '#be123c' : '#fb7185' },
+      { label: 'Ideas / Research', color: isLight ? '#4338ca' : '#818cf8' },
+      { label: 'Zen / General', color: isLight ? '#0f766e' : '#2dd4bf' },
+      { label: 'Untagged Notes', color: isLight ? '#7c3aed' : '#c084fc' }
+    ];
+    if (this.customTagColors) {
+      for (const [tag, color] of Object.entries(this.customTagColors)) {
+        if (tag && color) {
+          entries.unshift({ label: `Custom: #${tag}`, color });
+        }
+      }
+    }
+    return entries;
   }
 
   hexToRgba(hex, alpha) {
@@ -197,7 +265,8 @@ class KnowledgeGraph {
         radius: nodeRadius,
         labelWidth,
         color,
-        glowColor: this.hexToRgba(color, 0.2)
+        glowColor: this.hexToRgba(color, 0.2),
+        visAlpha: 1
       };
 
       this.nodes.push(node);
@@ -342,6 +411,14 @@ class KnowledgeGraph {
   }
 
   _isNodeVisible(node) {
+    if (this.timelineVisibleIds && !this.timelineVisibleIds.has(node.id)) {
+      return false;
+    }
+    if (this.searchQuery && this.searchQuery !== '#' && !this._nodeMatchesSearch(node)) {
+      if (typeof node.visAlpha === 'number' && node.visAlpha <= 0.03) {
+        return false;
+      }
+    }
     if (this.localMode && this.centerNodeId) {
       if (node.id === this.centerNodeId) return true;
       const adj = this.adjacency.get(this.centerNodeId);
@@ -391,11 +468,18 @@ class KnowledgeGraph {
   simulate(steps = 1, pinnedNode = null) {
     const repulsionRange = 260;
     const centerPull = 0.004 * this.centerForce;
+    for (const node of this.nodes) {
+      const targetAlpha = this._nodeMatchesSearch(node) ? 1 : 0;
+      const cur = typeof node.visAlpha === 'number' ? node.visAlpha : 1;
+      node.visAlpha = Math.abs(targetAlpha - cur) < 0.02 ? targetAlpha : cur + (targetAlpha - cur) * 0.25;
+    }
     for (let s = 0; s < steps; s++) {
       for (let i = 0; i < this.nodes.length; i++) {
+        const a = this.nodes[i];
+        if (!this._isNodeVisible(a) || !this._nodeMatchesSearch(a)) continue;
         for (let j = i + 1; j < this.nodes.length; j++) {
-          const a = this.nodes[i];
           const b = this.nodes[j];
+          if (!this._isNodeVisible(b) || !this._nodeMatchesSearch(b)) continue;
           const dx = b.x - a.x;
           const dy = b.y - a.y;
           const dist = Math.hypot(dx, dy) || 1;
@@ -410,6 +494,14 @@ class KnowledgeGraph {
       }
 
       for (const link of this.links) {
+        if (
+          !this._isNodeVisible(link.source) ||
+          !this._isNodeVisible(link.target) ||
+          !this._nodeMatchesSearch(link.source) ||
+          !this._nodeMatchesSearch(link.target)
+        ) {
+          continue;
+        }
         const dx = link.target.x - link.source.x;
         const dy = link.target.y - link.source.y;
         const dist = Math.hypot(dx, dy) || 1;
@@ -443,10 +535,14 @@ class KnowledgeGraph {
   }
 
   _nodeMatchesSearch(node) {
-    if (!this.searchQuery) return true;
-    if (node.title.toLowerCase().includes(this.searchQuery)) return true;
-    const tags = node.note && Array.isArray(node.note.tags) ? node.note.tags : [];
-    return tags.some(t => t.toLowerCase().includes(this.searchQuery));
+    if (!this.searchQuery || this.searchQuery === '#') return true;
+    if (this.searchQuery.startsWith('#')) {
+      const tagNeedle = this.searchQuery.slice(1).trim();
+      if (!tagNeedle) return true;
+      const tags = node.note && Array.isArray(node.note.tags) ? node.note.tags : [];
+      return tags.some(t => t.toLowerCase().replace(/^#/, '').includes(tagNeedle));
+    }
+    return node.title.toLowerCase().includes(this.searchQuery);
   }
 
   render() {
@@ -475,11 +571,12 @@ class KnowledgeGraph {
       const isSearchRelevant =
         !hasSearch || (this._nodeMatchesSearch(source) && this._nodeMatchesSearch(target));
 
-      let alpha = 1;
+      const srcVis = typeof source.visAlpha === 'number' ? source.visAlpha : 1;
+      const tgtVis = typeof target.visAlpha === 'number' ? target.visAlpha : 1;
+      let alpha = Math.min(srcVis, tgtVis);
+      if (alpha <= 0.02) continue;
       if (hovered) {
-        alpha = isConnectedToHover ? 1 : 0.14;
-      } else if (hasSearch && !isSearchRelevant) {
-        alpha = 0.14;
+        alpha *= isConnectedToHover ? 1 : 0.14;
       }
 
       const ux = dx / dist;
@@ -531,11 +628,10 @@ class KnowledgeGraph {
       const isNeighbor = hoveredNeighbors && hoveredNeighbors.has(node.id);
       const isSearchMatch = this._nodeMatchesSearch(node);
 
-      let alpha = 1;
+      let alpha = typeof node.visAlpha === 'number' ? node.visAlpha : 1;
+      if (alpha <= 0.02) continue;
       if (hovered) {
-        alpha = isHovered || isNeighbor ? 1 : 0.18;
-      } else if (hasSearch) {
-        alpha = isSearchMatch ? 1 : 0.18;
+        alpha *= isHovered || isNeighbor ? 1 : 0.18;
       }
 
       this.ctx.save();
@@ -604,6 +700,64 @@ class KnowledgeGraph {
       }
     }
     return null;
+  }
+
+  _getNodeChronoTimestamp(node) {
+    const note = node.note || {};
+    if (typeof note.created === 'number' && note.created > 0) return note.created;
+    const titleDate = (node.title || '').match(/(\d{4}-\d{2}-\d{2})/);
+    if (titleDate) {
+      const ts = Date.parse(titleDate[1]);
+      if (!Number.isNaN(ts)) return Math.floor(ts / 1000);
+    }
+    if (typeof note.modified === 'number' && note.modified > 0) return note.modified;
+    return 0;
+  }
+
+  startTimelineAnimation({ onProgress, onComplete } = {}) {
+    this.stopTimelineAnimation(false);
+    if (this.nodes.length === 0) {
+      if (onComplete) onComplete();
+      return;
+    }
+    const ordered = [...this.nodes].sort(
+      (a, b) => this._getNodeChronoTimestamp(a) - this._getNodeChronoTimestamp(b)
+    );
+    this.timelineVisibleIds = new Set();
+    let idx = 0;
+    const stepMs = Math.max(120, Math.min(420, Math.floor(4500 / ordered.length)));
+
+    const step = () => {
+      if (idx >= ordered.length) {
+        this.timelineVisibleIds = null;
+        this._timelineTimer = null;
+        this.render();
+        if (onComplete) onComplete();
+        return;
+      }
+      const node = ordered[idx];
+      this.timelineVisibleIds.add(node.id);
+      node.visAlpha = 0.2;
+      this.reheat(0.28);
+      const ts = this._getNodeChronoTimestamp(node);
+      const dateLabel = ts ? new Date(ts * 1000).toISOString().slice(0, 10) : '';
+      if (onProgress) onProgress(idx + 1, ordered.length, dateLabel, node.title);
+      idx++;
+      this._timelineTimer = setTimeout(step, stepMs);
+    };
+    step();
+  }
+
+  stopTimelineAnimation(reset = true) {
+    if (this._timelineTimer) {
+      clearTimeout(this._timelineTimer);
+      this._timelineTimer = null;
+    }
+    if (reset) {
+      this.timelineVisibleIds = null;
+      for (const n of this.nodes) n.visAlpha = 1;
+      this.render();
+    }
   }
 
   initEvents() {

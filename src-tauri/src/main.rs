@@ -19,6 +19,7 @@ pub struct NoteMetadata {
     pub rel_path: String,
     pub folder: String,
     pub modified: u64,
+    pub created: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -748,13 +749,21 @@ fn collect_markdown_files(vault_root: &Path, dir_path: &Path, notes: &mut Vec<No
             .unwrap_or("Untitled")
             .to_string();
 
-        let modified = entry
-            .metadata()
-            .and_then(|m| m.modified())
+        let meta_res = entry.metadata();
+        let modified = meta_res
+            .as_ref()
             .ok()
+            .and_then(|m| m.modified().ok())
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        let created = meta_res
+            .as_ref()
+            .ok()
+            .and_then(|m| m.created().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(modified);
 
         let rel_path = to_slash_rel_path(vault_root, &path);
         let folder = path
@@ -768,6 +777,7 @@ fn collect_markdown_files(vault_root: &Path, dir_path: &Path, notes: &mut Vec<No
             rel_path,
             folder,
             modified,
+            created,
         });
     }
 }
@@ -921,12 +931,21 @@ fn rename_note(
             .map_err(|e| format!("Failed to rename note: {}", e))?;
     }
 
-    let modified = fs::metadata(&new_path)
-        .and_then(|m| m.modified())
+    let meta_res = fs::metadata(&new_path);
+    let modified = meta_res
+        .as_ref()
         .ok()
+        .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let created = meta_res
+        .as_ref()
+        .ok()
+        .and_then(|m| m.created().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(modified);
 
     let rel_path = to_slash_rel_path(&vault_root, &new_path);
     let folder = new_path
@@ -940,6 +959,7 @@ fn rename_note(
         rel_path,
         folder,
         modified,
+        created,
     })
 }
 
@@ -1005,12 +1025,21 @@ fn duplicate_note(
     fs::copy(&src_path, &dest_path)
         .map_err(|e| format!("Failed to duplicate note: {}", e))?;
 
-    let modified = fs::metadata(&dest_path)
-        .and_then(|m| m.modified())
+    let meta_res = fs::metadata(&dest_path);
+    let modified = meta_res
+        .as_ref()
         .ok()
+        .and_then(|m| m.modified().ok())
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs())
         .unwrap_or(0);
+    let created = meta_res
+        .as_ref()
+        .ok()
+        .and_then(|m| m.created().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(modified);
 
     let rel_path = to_slash_rel_path(vault_root, &dest_path);
     let folder = dest_path
@@ -1024,6 +1053,7 @@ fn duplicate_note(
         rel_path,
         folder,
         modified,
+        created,
     })
 }
 

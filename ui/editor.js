@@ -673,7 +673,15 @@ class LivePreviewEditor {
           `<span class="lp-syntax">${this._escapeHtml(marker)}</span>` +
           `</span>`;
       } else if (match[9]) {
-        result += `<span class="lp-tag">${this._escapeHtml(full)}</span>`;
+        const body = full.slice(1);
+        const isHexColor =
+          !/[a-zA-Z]/.test(body) ||
+          /^(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8}|0{3,4}|[fF]{3,4}|(?:[0-9]+[a-fA-F]|[a-fA-F]+[0-9])[0-9a-fA-F]{1,2})$/.test(body);
+        if (isHexColor) {
+          result += this._escapeHtml(full);
+        } else {
+          result += `<span class="lp-tag">${this._escapeHtml(full)}</span>`;
+        }
       }
 
       lastIndex = tokenRegex.lastIndex;
